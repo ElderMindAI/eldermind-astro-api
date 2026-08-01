@@ -47,7 +47,18 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     settings.validate_production()
     get_cache()
-    yield
+
+    # A mounted sub-application's lifespan never runs — Starlette only runs the
+    # outermost one. The MCP session manager starts its task group there, so it
+    # has to be entered here or every /mcp request fails with
+    # "Task group is not initialized".
+    mcp_server = getattr(app.state, "mcp_server", None)
+    if mcp_server is None:
+        yield
+    else:
+        async with mcp_server.session_manager.run():
+            yield
+
     await get_cache().close()
 
 
@@ -100,9 +111,12 @@ def create_app() -> FastAPI:
     try:
         from app.mcp_mount import make_authenticated_mcp_app
 
-        app.mount("/mcp", make_authenticated_mcp_app())
+        mounted = make_authenticated_mcp_app()
+        app.mount("/mcp", mounted.app)
+        # Picked up by `lifespan` above, which must run the session manager.
+        app.state.mcp_server = mounted.server
     except ImportError:  # pragma: no cover - exercised only without the SDK
-        pass
+        app.state.mcp_server = None
 
     @app.get("/health", response_model=HealthResponse, tags=["meta"], summary="Liveness")
     async def health() -> HealthResponse:

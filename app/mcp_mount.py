@@ -16,11 +16,11 @@ routes. Two things have to be bridged:
 from __future__ import annotations
 
 from contextvars import ContextVar
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, NamedTuple
 
 from app.auth import ApiKeyRecord, get_store
 from app.errors import ApiError
-from app.mcp_server import build_mcp_server, render_engine_error
+from app.mcp_server import build_mcp_server
 
 #: Set by the ASGI middleware below, read by `current_api_key` inside a tool.
 _current_key: ContextVar[ApiKeyRecord | None] = ContextVar(
@@ -49,10 +49,38 @@ def _extract_bearer(headers: list[tuple[bytes, bytes]]) -> str | None:
     return None
 
 
-def make_authenticated_mcp_app() -> Callable[..., Awaitable[Any]]:
-    """Return an ASGI app serving MCP at `/mcp`, authenticated per request."""
+class MountedMcp(NamedTuple):
+    """The mountable ASGI app plus the server whose lifespan must be run.
+
+    Mounting an ASGI sub-application does not run its lifespan — Starlette only
+    runs the lifespan of the outermost app. The MCP session manager starts its
+    task group there, so without wiring it into the parent's lifespan every
+    request fails with "Task group is not initialized". Hence this pair: the
+    caller mounts `app` and awaits `session_manager.run()` for the process
+    lifetime.
+    """
+
+    app: Callable[..., Awaitable[Any]]
+    server: Any
+
+
+def make_authenticated_mcp_app() -> MountedMcp:
+    """Build an ASGI app serving MCP at `/mcp`, authenticated per request."""
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    from app.config import get_settings
+
+    settings = get_settings()
     server = build_mcp_server(current_api_key)
-    inner = server.streamable_http_app(streamable_http_path="/")
+    inner = server.streamable_http_app(
+        streamable_http_path="/",
+        # DNS-rebinding protection. The public hostname has to be declared or
+        # every request through nginx comes back 421 Misdirected Request.
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=settings.allowed_hosts,
+            allowed_origins=["*"],
+        ),
+    )
 
     async def app(scope: dict, receive: Callable, send: Callable) -> None:
         if scope["type"] != "http":
@@ -67,17 +95,4 @@ def make_authenticated_mcp_app() -> Callable[..., Awaitable[Any]]:
         finally:
             _current_key.reset(reset_token)
 
-    return app
-
-
-def wrap_tool_errors(func: Callable[..., Awaitable[str]]) -> Callable[..., Awaitable[str]]:
-    """Render exceptions as model-readable text instead of protocol errors."""
-
-    async def wrapper(*args: Any, **kwargs: Any) -> str:
-        try:
-            return await func(*args, **kwargs)
-        except Exception as exc:  # noqa: BLE001 - the model must see the reason
-            return render_engine_error(exc)
-
-    wrapper.__name__ = func.__name__
-    return wrapper
+    return MountedMcp(app=app, server=server)

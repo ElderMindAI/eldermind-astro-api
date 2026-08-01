@@ -191,8 +191,8 @@ def build_mcp_server(api_key_resolver) -> MCPServer:
         resolved = await run_calculation(
             resolve_location_and_time,
             birth_place=place,
-            birth_date=date(2000, 1, 1),
-            birth_time=time(12, 0),
+            local_date=date(2000, 1, 1),
+            local_time=time(12, 0),
         )
         return _render(
             {

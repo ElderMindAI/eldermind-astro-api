@@ -33,8 +33,8 @@ async def resolve_subject(subject: Subject) -> tuple[EngineSubject, dict[str, An
         resolved = await run_calculation(
             resolve_location_and_time,
             birth_place=subject.birth_place,
-            birth_date=subject.birth_date,
-            birth_time=subject.birth_time or _noon(),
+            local_date=subject.birth_date,
+            local_time=subject.birth_time or _noon(),
         )
         fields["latitude"] = resolved.latitude
         fields["longitude"] = resolved.longitude

@@ -173,8 +173,8 @@ async def geocode(body: GeocodeRequest, api_key: ApiKey) -> dict[str, Any]:
     resolved = await run_calculation(
         resolve_location_and_time,
         birth_place=body.place,
-        birth_date=date(2000, 1, 1),
-        birth_time=time(12, 0),
+        local_date=date(2000, 1, 1),
+        local_time=time(12, 0),
     )
     return {
         "query": body.place,

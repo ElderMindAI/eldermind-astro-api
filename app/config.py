@@ -24,6 +24,20 @@ class Settings(BaseSettings):
     base_url: str = "http://127.0.0.1:8010"
     docs_url: str = "https://eldermind.io/api/docs"
 
+    #: Host headers the MCP transport will accept, comma-separated. The SDK
+    #: rejects anything else with 421 as DNS-rebinding protection — correct, but
+    #: it means the public hostname MUST be listed here or every MCP request
+    #: fails once the service sits behind nginx.
+    mcp_allowed_hosts: str = "127.0.0.1:8010,localhost:8010,api.eldermind.io"
+
+    @property
+    def allowed_hosts(self) -> list[str]:
+        hosts = [h.strip() for h in self.mcp_allowed_hosts.split(",") if h.strip()]
+        if not self.is_production:
+            # Starlette's TestClient sends Host: testserver.
+            hosts += ["testserver", "127.0.0.1", "localhost"]
+        return hosts
+
     # --- Concurrency (§2.5: the VPS has ONE vCPU) ---
     #: Hard ceiling on simultaneous CPU-bound calculations. Not an optimisation:
     #: without it, three concurrent transit requests stall the frontend, the
