@@ -18,7 +18,8 @@ from __future__ import annotations
 from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, NamedTuple
 
-from app.auth import ApiKeyRecord, get_store
+from app.auth import ApiKeyRecord
+from app.dependencies import resolve_bearer
 from app.errors import ApiError
 from app.mcp_server import build_mcp_server
 
@@ -87,8 +88,10 @@ def make_authenticated_mcp_app() -> MountedMcp:
             await inner(scope, receive, send)
             return
 
+        # Accepts a raw API key or an OAuth access token — Cursor sends the
+        # first, Claude.ai the second, and the tools cannot tell them apart.
         token = _extract_bearer(scope.get("headers", []))
-        record = get_store().verify(token) if token else None
+        record = resolve_bearer(token) if token else None
         reset_token = _current_key.set(record)
         try:
             await inner(scope, receive, send)

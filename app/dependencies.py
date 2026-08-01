@@ -17,6 +17,8 @@ from fastapi import Depends, Request
 
 from app.auth import ApiKeyRecord, UsageEvent, get_store
 from app.errors import ApiError
+from app.oauth import get_provider
+from app.oauth_routes import unauthenticated_challenge
 
 
 def _bearer_token(request: Request) -> str:
@@ -25,24 +27,40 @@ def _bearer_token(request: Request) -> str:
     if scheme.lower() != "bearer" or not token.strip():
         raise ApiError(
             "INVALID_API_KEY",
-            "Provide your key as 'Authorization: Bearer sk_live_...'.",
-            headers={"WWW-Authenticate": "Bearer"},
+            "Provide your key as 'Authorization: Bearer sk_live_...', or "
+            "connect through the OAuth flow.",
+            headers={"WWW-Authenticate": unauthenticated_challenge()},
         )
     return token.strip()
 
 
+def resolve_bearer(token: str) -> ApiKeyRecord | None:
+    """Resolve a bearer token, whichever kind it is.
+
+    Two credentials reach this service and both end up as the same record: a raw
+    API key (Cursor, VS Code, scripts) and an OAuth access token (Claude.ai and
+    other chat connectors). Downstream code never learns which one it was, so
+    entitlements, credits and rate limits are enforced in exactly one place.
+    """
+    record = get_store().verify(token)
+    if record is not None:
+        return record
+    return get_provider().resolve(token)
+
+
 async def require_api_key(request: Request) -> ApiKeyRecord:
     """Authenticate, then apply the per-key rate limit."""
-    store = get_store()
-    record = store.verify(_bearer_token(request))
+    record = resolve_bearer(_bearer_token(request))
     if record is None:
         raise ApiError(
             "INVALID_API_KEY",
-            "This API key is not valid, or has been revoked.",
-            headers={"WWW-Authenticate": "Bearer"},
+            "This credential is not valid, has expired, or has been revoked.",
+            # RFC 9728: pointing at the metadata is what lets a connector
+            # discover the OAuth flow instead of just failing.
+            headers={"WWW-Authenticate": unauthenticated_challenge()},
         )
 
-    store.check_rate_limit(record)
+    get_store().check_rate_limit(record)
     request.state.api_key = record
     return record
 

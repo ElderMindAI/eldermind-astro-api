@@ -57,7 +57,10 @@ def test_calculation_requires_a_key(anonymous_client: TestClient) -> None:
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "INVALID_API_KEY"
-    assert response.headers["WWW-Authenticate"] == "Bearer"
+    # Since phase 6 the challenge also points at the OAuth metadata (RFC 9728),
+    # which is what lets a chat connector discover the flow rather than just
+    # failing. See tests/test_oauth.py for the discovery path itself.
+    assert response.headers["WWW-Authenticate"].startswith("Bearer")
 
 
 def test_malformed_authorization_header_is_rejected(anonymous_client: TestClient) -> None:

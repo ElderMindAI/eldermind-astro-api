@@ -19,7 +19,8 @@ from eldermind_core import ENGINE_VERSION
 from app.cache import get_cache
 from app.config import get_settings
 from app.errors import register_error_handlers
-from app.routers import systems, tools
+from app.oauth_routes import register_oauth
+from app.routers import oauth_consent, systems, tools
 from app.schemas import HealthResponse
 
 DESCRIPTION = """
@@ -103,6 +104,12 @@ def create_app() -> FastAPI:
     register_error_handlers(app)
     app.include_router(systems.router)
     app.include_router(tools.router)
+    app.include_router(oauth_consent.router)
+
+    # OAuth 2.1: authorization server metadata, /authorize, /token, dynamic
+    # client registration, revocation and protected resource metadata. Without
+    # these a chat connector cannot discover how to authenticate at all.
+    register_oauth(app)
 
     # MCP lives in this same process, over the same engine and the same cache.
     # Optional at import time so the REST service still starts if the MCP SDK

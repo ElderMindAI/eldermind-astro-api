@@ -73,6 +73,36 @@ curl -X POST http://127.0.0.1:8010/v1/profile/complete \
 
 Lokalnie, przez stdio: `python run_mcp_stdio.py`.
 
+### Claude.ai / ChatGPT — bez kopiowania kluczy (OAuth 2.1)
+
+Użytkownik podaje **wyłącznie URL** `https://api.eldermind.io/mcp` i przechodzi
+logowanie. Reszta jest odkrywana automatycznie:
+
+| Krok | Standard | Endpoint |
+|---|---|---|
+| 401 wskazuje metadane | RFC 9728 | `WWW-Authenticate: ... resource_metadata="..."` |
+| Metadane zasobu | RFC 9728 | `/.well-known/oauth-protected-resource/mcp` |
+| Metadane serwera autoryzacji | RFC 8414 | `/.well-known/oauth-authorization-server` |
+| Rejestracja klienta | RFC 7591 | `POST /register` |
+| Autoryzacja + PKCE | OAuth 2.1 | `GET /authorize` → ekran zgody → `POST /token` |
+| Odwołanie | RFC 7009 | `POST /revoke` |
+
+**Token OAuth to delegacja istniejącego konta, nie nowe konto.** Ekran zgody
+prosi raz o klucz API; wydany token nosi jego identyfikator. Dzięki temu
+uprawnienia, kredyty i limity działają identycznie niezależnie od tego, czy
+żądanie przyszło z `Bearer sk_live_...`, czy z tokenu OAuth — reguły żyją
+w jednym miejscu.
+
+**Zakresy zawężają, nigdy nie poszerzają.** Efektywny dostęp to część wspólna
+uprawnień planu i zakresów tokenu. Zgoda na `system:bazi` nie da dostępu do
+wedyjskiej, a plan obejmujący wszystko i tak nie przekroczy tego, na co
+użytkownik się zgodził. Katalog zakresów: `GET /oauth/scopes`.
+
+Access token żyje godzinę, refresh 30 dni i **rotuje przy każdym użyciu** — skradziony
+działa tylko do najbliższego odświeżenia przez prawdziwego klienta. Kod
+autoryzacyjny jest jednorazowy. Odwołanie klucza natychmiast unieważnia wszystkie
+wydane na niego tokeny.
+
 ### 14 narzędzi
 
 | Narzędzie | Kredyty |

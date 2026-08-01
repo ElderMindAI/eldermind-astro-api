@@ -16,8 +16,8 @@
       "headers": [
         {
           "name": "Authorization",
-          "description": "Bearer token: your Eldermind API key (sk_live_...). Get one free at https://eldermind.io/api",
-          "isRequired": true,
+          "description": "Bearer token: your Eldermind API key (sk_live_...). Optional — chat connectors sign in with OAuth 2.1 instead and need no header at all. Get a key free at https://eldermind.io/api",
+          "isRequired": false,
           "isSecret": true
         }
       ]
