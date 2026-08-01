@@ -7,12 +7,15 @@ in `app.service`, which the MCP tools call too.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 from eldermind_core.profile import ALL_SYSTEMS, credits_for
 
+from app.auth import assert_entitled, assert_has_credits
+from app.dependencies import ApiKey, meter
 from app.schemas import ErrorResponse, ProfileRequest, SystemRequest
 from app.service import compute, compute_single
 
@@ -21,7 +24,10 @@ router = APIRouter(prefix="/v1", tags=["systems"])
 _COMMON_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {"model": ErrorResponse, "description": "Malformed request"},
     401: {"model": ErrorResponse, "description": "Missing or invalid API key"},
+    402: {"model": ErrorResponse, "description": "Credit balance exhausted"},
+    403: {"model": ErrorResponse, "description": "Plan does not include this system"},
     422: {"model": ErrorResponse, "description": "Input rejected (timezone, DST, date range)"},
+    429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
     503: {"model": ErrorResponse, "description": "Calculation queue saturated"},
 }
 
@@ -91,8 +97,24 @@ def _register(path: str, key: str, name: str, description: str) -> None:
     # The system key is captured by closure, never as a parameter: FastAPI reads
     # the handler signature to build the OpenAPI schema, so an extra argument
     # would surface as a spurious query parameter on every endpoint.
-    async def endpoint(request: SystemRequest) -> dict[str, Any]:
-        return await compute_single(request.subject, key, request.detail)
+    async def endpoint(
+        body: SystemRequest, request: Request, api_key: ApiKey
+    ) -> dict[str, Any]:
+        credits = credits_for([key])
+        assert_entitled(api_key, [key])
+        assert_has_credits(api_key, credits)
+
+        started = time.perf_counter()
+        payload = await compute_single(body.subject, key, body.detail)
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+        # Charged only now: a rejected input costs the client nothing.
+        # The full public path, not the router suffix — a client correlating
+        # their logs with ours must see the string they actually called.
+        meter(request, api_key, f"/v1{path}", [key], credits, payload, elapsed_ms)
+        payload["meta"]["credits_charged"] = credits
+        payload["meta"]["credits_remaining"] = api_key.credits_remaining
+        return payload
 
     endpoint.__name__ = f"{key}_chart"
     router.post(
@@ -121,7 +143,19 @@ for _path, _key, _name, _description in _SYSTEMS:
     ),
     responses=_COMMON_RESPONSES,
 )
-async def complete_profile(request: ProfileRequest) -> dict[str, Any]:
-    payload = await compute(request.subject, list(request.systems), request.detail)
-    payload["meta"]["credits_charged"] = credits_for(request.systems)
+async def complete_profile(
+    body: ProfileRequest, request: Request, api_key: ApiKey
+) -> dict[str, Any]:
+    systems = list(body.systems)
+    credits = credits_for(systems)
+    assert_entitled(api_key, systems)
+    assert_has_credits(api_key, credits)
+
+    started = time.perf_counter()
+    payload = await compute(body.subject, systems, body.detail)
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+    meter(request, api_key, "/v1/profile/complete", systems, credits, payload, elapsed_ms)
+    payload["meta"]["credits_charged"] = credits
+    payload["meta"]["credits_remaining"] = api_key.credits_remaining
     return payload

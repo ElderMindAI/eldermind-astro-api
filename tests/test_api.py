@@ -105,14 +105,22 @@ def test_detail_levels_change_payload_size(client: TestClient) -> None:
 
 
 def test_pinned_reference_date_is_reproducible(client: TestClient) -> None:
-    """The promise that makes caching correct and an SLA possible (B1)."""
+    """The promise that makes caching correct and an SLA possible (B1).
+
+    Compares the chart data only. Wall-clock timing, the cache flag and the
+    credit balance are per-request facts about the call, not about the subject —
+    they are *expected* to differ, and folding them in would make this test
+    assert something false.
+    """
     first = client.post("/v1/profile/complete", json={"subject": SUBJECT}).json()
     second = client.post("/v1/profile/complete", json={"subject": SUBJECT}).json()
 
-    for payload in (first, second):
-        payload["meta"].pop("computed_ms", None)
-        payload["meta"].pop("cached", None)
-    assert first == second
+    def chart_only(payload: dict) -> dict:
+        return {key: value for key, value in payload.items() if key != "meta"}
+
+    assert chart_only(first) == chart_only(second)
+    assert first["meta"]["reference_date"] == second["meta"]["reference_date"]
+    assert first["meta"]["engine_version"] == second["meta"]["engine_version"]
 
 
 def test_second_identical_request_is_served_from_cache(client: TestClient) -> None:

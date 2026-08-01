@@ -1,0 +1,263 @@
+"""Tests for the commercial layer: keys, entitlements, credits, rate limiting.
+
+The properties worth guarding are the ones that cost real money or real trust if
+they break: a key must never be stored in plaintext, a rejected request must
+never be charged, and a customer on the wrong plan must be told which problem
+they actually have.
+"""
+
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.auth import KeyStore, generate_key, key_prefix
+
+from tests.conftest import AUTH, SUBJECT
+
+
+# --- Key handling ----------------------------------------------------------
+
+
+def test_plaintext_key_is_never_stored(store: KeyStore) -> None:
+    """A database leak must not hand anyone a working key (§7.1)."""
+    raw, record = store.create(name="leak test", plan="all_access")
+
+    assert raw not in record.key_hash
+    assert record.key_hash.startswith("$argon2id$")
+    # The prefix is deliberately non-secret: it is what the dashboard shows.
+    assert record.key_prefix == raw[:12]
+    assert len(record.key_prefix) < len(raw)
+
+
+def test_key_verification_round_trip(store: KeyStore) -> None:
+    raw, record = store.create()
+    assert store.verify(raw) is record
+    assert store.verify(generate_key()) is None
+
+
+def test_revoked_key_stops_working(store: KeyStore) -> None:
+    raw, _ = store.create()
+    assert store.verify(raw) is not None
+    assert store.revoke(raw) is True
+    assert store.verify(raw) is None
+
+
+def test_key_prefix_identifies_without_revealing() -> None:
+    raw = generate_key()
+    assert key_prefix(raw) == raw[:12]
+    assert raw.startswith("sk_live_")
+
+
+# --- Authentication boundary ----------------------------------------------
+
+
+def test_calculation_requires_a_key(anonymous_client: TestClient) -> None:
+    response = anonymous_client.post("/v1/bazi/chart", json={"subject": SUBJECT})
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "INVALID_API_KEY"
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+
+
+def test_malformed_authorization_header_is_rejected(anonymous_client: TestClient) -> None:
+    response = anonymous_client.post(
+        "/v1/bazi/chart",
+        json={"subject": SUBJECT},
+        headers={"Authorization": "sk_test_development"},  # missing "Bearer "
+    )
+    assert response.status_code == 401
+
+
+def test_unknown_key_is_rejected(anonymous_client: TestClient) -> None:
+    response = anonymous_client.post(
+        "/v1/bazi/chart",
+        json={"subject": SUBJECT},
+        headers={"Authorization": f"Bearer {generate_key()}"},
+    )
+    assert response.status_code == 401
+
+
+def test_public_endpoints_need_no_key(anonymous_client: TestClient) -> None:
+    """Health and the catalogue must answer before anyone has a key."""
+    assert anonymous_client.get("/health").status_code == 200
+    assert anonymous_client.get("/v1/meta/systems").status_code == 200
+
+
+# --- Entitlements ----------------------------------------------------------
+
+
+def test_plan_without_the_system_gets_403_not_402(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    """Wrong plan and no credits are different problems with different fixes."""
+    raw, _ = store.create(plan="starter", entitlements=["human_design"])
+    headers = {"Authorization": f"Bearer {raw}"}
+
+    allowed = anonymous_client.post(
+        "/v1/human-design/chart", json={"subject": SUBJECT}, headers=headers
+    )
+    assert allowed.status_code == 200
+
+    denied = anonymous_client.post(
+        "/v1/vedic/chart", json={"subject": SUBJECT}, headers=headers
+    )
+    assert denied.status_code == 403
+    error = denied.json()["error"]
+    assert error["code"] == "SYSTEM_NOT_ENTITLED"
+    assert error["systems"] == ["vedic"]
+    assert "upgrade_url" in error, "a 403 without a way forward is a dead end"
+
+
+def test_bundle_is_blocked_when_any_system_is_unentitled(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    raw, _ = store.create(plan="starter", entitlements=["bazi"])
+    response = anonymous_client.post(
+        "/v1/profile/complete",
+        json={"subject": SUBJECT},
+        headers={"Authorization": f"Bearer {raw}"},
+    )
+    assert response.status_code == 403
+    assert len(response.json()["error"]["systems"]) == 7
+
+
+# --- Credits ---------------------------------------------------------------
+
+
+def test_credits_are_deducted(client: TestClient) -> None:
+    before = client.get("/v1/meta/usage").json()["credits_remaining"]
+    client.post("/v1/profile/complete", json={"subject": SUBJECT})
+    after = client.get("/v1/meta/usage").json()["credits_remaining"]
+
+    assert before - after == 6, "bundle should cost exactly the advertised 6 credits"
+
+
+def test_vedic_costs_more_than_a_light_system(client: TestClient) -> None:
+    """Pricing follows measured CPU cost: Vedic is ~30 ms, BaZi is <1 ms."""
+    start = client.get("/v1/meta/usage").json()["credits_remaining"]
+    client.post("/v1/bazi/chart", json={"subject": SUBJECT})
+    after_bazi = client.get("/v1/meta/usage").json()["credits_remaining"]
+    client.post("/v1/vedic/chart", json={"subject": SUBJECT})
+    after_vedic = client.get("/v1/meta/usage").json()["credits_remaining"]
+
+    assert start - after_bazi == 1
+    assert after_bazi - after_vedic == 2
+
+
+def test_failed_request_is_not_charged(client: TestClient) -> None:
+    """A bad timezone is our validation, not the client's consumption."""
+    before = client.get("/v1/meta/usage").json()["credits_remaining"]
+    response = client.post(
+        "/v1/vedic/chart", json={"subject": {**SUBJECT, "timezone": "Mars/Olympus"}}
+    )
+    after = client.get("/v1/meta/usage").json()["credits_remaining"]
+
+    assert response.status_code == 422
+    assert before == after
+
+
+def test_exhausted_credits_give_402_with_instructions(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    """The message is written for a model to relay, not just for a log."""
+    raw, record = store.create(plan="free")
+    record.credits_used = record.credits_limit
+
+    response = anonymous_client.post(
+        "/v1/bazi/chart",
+        json={"subject": SUBJECT},
+        headers={"Authorization": f"Bearer {raw}"},
+    )
+
+    assert response.status_code == 402
+    error = response.json()["error"]
+    assert error["code"] == "INSUFFICIENT_CREDITS"
+    assert error["credits_remaining"] == 0
+    assert "upgrade_url" in error
+    assert "do not invent a result" in error["message"]
+
+
+def test_response_reports_the_running_balance(client: TestClient) -> None:
+    payload = client.post("/v1/bazi/chart", json={"subject": SUBJECT}).json()
+    assert payload["meta"]["credits_charged"] == 1
+    assert payload["meta"]["credits_remaining"] > 0
+
+
+# --- Rate limiting ---------------------------------------------------------
+
+
+def test_rate_limit_triggers_with_retry_after(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    raw, record = store.create(plan="free")  # 10 requests per minute
+    headers = {"Authorization": f"Bearer {raw}"}
+
+    for _ in range(record.rate_limit_rpm):
+        assert anonymous_client.get("/v1/meta/usage", headers=headers).status_code == 200
+
+    limited = anonymous_client.get("/v1/meta/usage", headers=headers)
+    assert limited.status_code == 429
+    assert limited.json()["error"]["code"] == "RATE_LIMITED"
+    assert int(limited.headers["Retry-After"]) > 0
+
+
+def test_rate_limits_are_per_key(anonymous_client: TestClient, store: KeyStore) -> None:
+    """One noisy customer must not throttle another."""
+    noisy_raw, noisy = store.create(plan="free")
+    quiet_raw, _ = store.create(plan="free")
+
+    for _ in range(noisy.rate_limit_rpm + 1):
+        anonymous_client.get(
+            "/v1/meta/usage", headers={"Authorization": f"Bearer {noisy_raw}"}
+        )
+
+    response = anonymous_client.get(
+        "/v1/meta/usage", headers={"Authorization": f"Bearer {quiet_raw}"}
+    )
+    assert response.status_code == 200
+
+
+# --- Usage events ----------------------------------------------------------
+
+
+def test_usage_events_contain_no_personal_data(client: TestClient, store: KeyStore) -> None:
+    """§7.2: metrics only. Birth data must never reach storage or logs."""
+    client.post("/v1/profile/complete", json={"subject": SUBJECT})
+
+    assert store.usage_events
+    for event in store.usage_events:
+        serialised = repr(event)
+        assert SUBJECT["birth_date"] not in serialised
+        assert SUBJECT["full_name"] not in serialised
+        assert str(SUBJECT["latitude"]) not in serialised
+
+
+def test_usage_endpoint_reports_consumption(client: TestClient) -> None:
+    client.post("/v1/bazi/chart", json={"subject": SUBJECT})
+    client.post("/v1/bazi/chart", json={"subject": SUBJECT})  # cache hit
+
+    payload = client.get("/v1/meta/usage").json()
+    assert payload["requests_total"] == 2
+    assert payload["cache_hit_rate"] == 0.5
+    assert payload["recent"][-1]["endpoint"] == "/v1/bazi/chart"
+    assert payload["recent"][-1]["request_id"].startswith("req_")
+
+
+def test_cached_responses_are_still_charged(client: TestClient) -> None:
+    """The client got the answer they asked for; the saving is ours, not theirs."""
+    client.post("/v1/bazi/chart", json={"subject": SUBJECT})
+    before = client.get("/v1/meta/usage").json()["credits_remaining"]
+    payload = client.post("/v1/bazi/chart", json={"subject": SUBJECT}).json()
+    after = client.get("/v1/meta/usage").json()["credits_remaining"]
+
+    assert payload["meta"]["cached"] is True
+    assert before - after == 1
+
+
+@pytest.mark.parametrize("plan", ["free", "starter", "all_access", "business"])
+def test_every_plan_is_usable(store: KeyStore, plan: str) -> None:
+    """Guard against a pricing edit that leaves a plan with no credits or no limit."""
+    _, record = store.create(plan=plan)
+    assert record.credits_limit > 0
+    assert record.rate_limit_rpm > 0

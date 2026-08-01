@@ -26,7 +26,9 @@ from eldermind_core.services.ephemeris import (
 )
 from eldermind_core.services.geocoder import resolve_location_and_time
 
+from app.auth import assert_has_credits, get_store
 from app.concurrency import run_calculation
+from app.dependencies import ApiKey
 from app.errors import ApiError
 from app.schemas import (
     EphemerisRequest,
@@ -124,11 +126,13 @@ def _positions(
         422: {"model": ErrorResponse, "description": "House system undefined at this latitude"},
     },
 )
-async def ephemeris_positions(request: EphemerisRequest) -> dict[str, Any]:
-    instant = _parse_instant(request.datetime_utc)
-    if request.bodies:
+async def ephemeris_positions(
+    body: EphemerisRequest, api_key: ApiKey
+) -> dict[str, Any]:
+    instant = _parse_instant(body.datetime_utc)
+    if body.bodies:
         known = {name.lower() for name in PLANET_IDS}
-        unknown = [b for b in request.bodies if b.lower() not in known]
+        unknown = [b for b in body.bodies if b.lower() not in known]
         if unknown:
             raise ApiError(
                 "INVALID_REQUEST",
@@ -136,15 +140,19 @@ async def ephemeris_positions(request: EphemerisRequest) -> dict[str, Any]:
                 f"Supported: {', '.join(PLANET_IDS)}.",
                 field="bodies",
             )
-    return await run_calculation(
+
+    assert_has_credits(api_key, 1)
+    result = await run_calculation(
         _positions,
         instant,
-        request.bodies,
-        request.zodiac,
-        request.latitude,
-        request.longitude,
-        request.house_system,
+        body.bodies,
+        body.zodiac,
+        body.latitude,
+        body.longitude,
+        body.house_system,
     )
+    get_store().charge(api_key, 1)
+    return result
 
 
 @router.post(
@@ -157,17 +165,19 @@ async def ephemeris_positions(request: EphemerisRequest) -> dict[str, Any]:
     ),
     responses={422: {"model": ErrorResponse, "description": "Place could not be resolved"}},
 )
-async def geocode(request: GeocodeRequest) -> dict[str, Any]:
+async def geocode(body: GeocodeRequest, api_key: ApiKey) -> dict[str, Any]:
     from datetime import date, time
 
+    # Free: it costs us a network call, not CPU, and charging for it would
+    # discourage the one step that makes every downstream MCP flow work.
     resolved = await run_calculation(
         resolve_location_and_time,
-        birth_place=request.place,
+        birth_place=body.place,
         birth_date=date(2000, 1, 1),
         birth_time=time(12, 0),
     )
     return {
-        "query": request.place,
+        "query": body.place,
         "latitude": resolved.latitude,
         "longitude": resolved.longitude,
         "timezone": resolved.timezone,
@@ -185,6 +195,7 @@ async def geocode(request: GeocodeRequest) -> dict[str, Any]:
     responses={404: {"model": ErrorResponse}},
 )
 async def knowledge(
+    api_key: ApiKey,
     system: str = Path(description=f"One of: {', '.join(sorted(AVAILABLE))}"),
 ) -> dict[str, Any]:
     if system not in AVAILABLE:
@@ -201,7 +212,7 @@ async def knowledge(
     summary="One knowledge entry · 1 credit",
     responses={404: {"model": ErrorResponse}},
 )
-async def knowledge_entry(system: str, key: str) -> dict[str, Any]:
+async def knowledge_entry(system: str, key: str, api_key: ApiKey) -> dict[str, Any]:
     if system not in AVAILABLE:
         raise ApiError(
             "UNKNOWN_KNOWLEDGE_KEY",
@@ -216,6 +227,43 @@ async def knowledge_entry(system: str, key: str) -> dict[str, Any]:
             field="key",
         )
     return {"system": system, "key": key, "entry": entries[key]}
+
+
+@router.get(
+    "/meta/usage",
+    summary="Your credit balance and recent calls · free",
+    description=(
+        "Consumption for the authenticated key. Contains metrics only — no birth "
+        "data, no names, nothing that identifies the people you computed (§7.2)."
+    ),
+)
+async def usage(api_key: ApiKey) -> dict[str, Any]:
+    events = [e for e in get_store().usage_events if e.api_key_id == api_key.key_id]
+    cached = sum(1 for e in events if e.cached)
+    return {
+        "key_prefix": api_key.key_prefix,
+        "plan": api_key.plan,
+        "entitlements": api_key.entitlements,
+        "credits_limit": api_key.credits_limit,
+        "credits_used": api_key.credits_used,
+        "credits_remaining": api_key.credits_remaining,
+        "rate_limit_rpm": api_key.rate_limit_rpm,
+        "requests_total": len(events),
+        "cache_hit_rate": round(cached / len(events), 3) if events else None,
+        "recent": [
+            {
+                "endpoint": e.endpoint,
+                "system": e.system,
+                "credits": e.credits,
+                "cached": e.cached,
+                "duration_ms": e.duration_ms,
+                "status_code": e.status_code,
+                "request_id": e.request_id,
+                "created_at": e.created_at.isoformat(),
+            }
+            for e in events[-100:]
+        ],
+    }
 
 
 @router.get(

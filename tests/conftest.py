@@ -10,10 +10,15 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+from app.auth import get_store, reset_store
 from app.cache import reset_cache
 from app.concurrency import reset_semaphore
 from app.config import get_settings
 from app.main import create_app
+
+#: The development key, seeded automatically outside production.
+DEV_KEY = "sk_test_development"
+AUTH = {"Authorization": f"Bearer {DEV_KEY}"}
 
 #: Reference date pinned so every assertion is stable regardless of when the
 #: suite runs — the point of bloker B1, exercised here as a client would.
@@ -36,12 +41,29 @@ def _clean_state():
     get_settings.cache_clear()
     reset_cache()
     reset_semaphore()
+    reset_store()
     yield
     reset_cache()
     reset_semaphore()
+    reset_store()
 
 
 @pytest.fixture
 def client() -> TestClient:
+    """Authenticated client — what almost every test wants."""
+    with TestClient(create_app()) as test_client:
+        test_client.headers.update(AUTH)
+        yield test_client
+
+
+@pytest.fixture
+def anonymous_client() -> TestClient:
+    """No Authorization header, for testing the auth boundary itself."""
     with TestClient(create_app()) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def store():
+    """The key store, already seeded with the development key."""
+    return get_store()
