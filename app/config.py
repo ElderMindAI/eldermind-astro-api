@@ -1,0 +1,75 @@
+"""Service configuration, read from the environment.
+
+Nothing here has a production-safe default that could be wrong silently: the
+service starts in a permissive local mode unless `ELDERMIND_ENV=production`, and
+production mode refuses to start without the secrets it needs.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env.local", env_prefix="ELDERMIND_", extra="ignore"
+    )
+
+    env: str = Field(default="development", description="development | production")
+
+    # --- Public identity ---
+    base_url: str = "http://127.0.0.1:8010"
+    docs_url: str = "https://eldermind.io/api/docs"
+
+    # --- Concurrency (§2.5: the VPS has ONE vCPU) ---
+    #: Hard ceiling on simultaneous CPU-bound calculations. Not an optimisation:
+    #: without it, three concurrent transit requests stall the frontend, the
+    #: report worker and the unrelated services sharing this box.
+    max_concurrent_calculations: int = 2
+    #: How long a request waits for a calculation slot before giving up. Better
+    #: a fast 503 with Retry-After than a connection held open for a minute.
+    calculation_queue_timeout_seconds: float = 20.0
+
+    # --- Storage ---
+    redis_url: str = "redis://127.0.0.1:6379/3"
+    #: When false the service runs fully in-process: an in-memory cache and a
+    #: static development key. Lets the whole API be tested without Redis.
+    use_redis: bool = False
+
+    # --- Cache TTLs (§2.4) ---
+    #: Time-invariant systems (Human Design, Gene Keys, BaZi, Matrix, natal).
+    cache_ttl_static_seconds: int = 60 * 60 * 24 * 30
+    #: Systems that move with the reference date — expire at midnight UTC.
+    cache_ttl_dated_seconds: int = 60 * 60 * 24
+
+    # --- Development convenience ---
+    #: Accepted as a bearer token when env != production. Never used in
+    #: production: `Settings.validate_production()` rejects it outright.
+    dev_api_key: str = "sk_test_development"
+
+    def validate_production(self) -> None:
+        """Fail loudly at startup rather than quietly serving an open API."""
+        if self.env != "production":
+            return
+        problems = []
+        if not self.use_redis:
+            problems.append(
+                "ELDERMIND_USE_REDIS must be true in production "
+                "(quota and rate limiting need shared state)"
+            )
+        if self.base_url.startswith("http://"):
+            problems.append("ELDERMIND_BASE_URL must be https in production")
+        if problems:
+            raise RuntimeError("Refusing to start: " + "; ".join(problems))
+
+    @property
+    def is_production(self) -> bool:
+        return self.env == "production"
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

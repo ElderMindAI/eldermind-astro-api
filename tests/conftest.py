@@ -1,0 +1,47 @@
+"""Shared fixtures.
+
+The service runs entirely in-process here: no Redis, no network. Geocoding is
+the one exception and the tests that would touch it are skipped rather than
+allowed to hit Nominatim from CI.
+"""
+
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.cache import reset_cache
+from app.concurrency import reset_semaphore
+from app.config import get_settings
+from app.main import create_app
+
+#: Reference date pinned so every assertion is stable regardless of when the
+#: suite runs — the point of bloker B1, exercised here as a client would.
+REFERENCE_DATE = "2026-07-31"
+
+SUBJECT = {
+    "birth_date": "1993-09-01",
+    "birth_time": "14:30",
+    "latitude": 52.2297,
+    "longitude": 21.0122,
+    "timezone": "Europe/Warsaw",
+    "gender": "male",
+    "full_name": "Marcin Jan Kowalski",
+    "reference_date": REFERENCE_DATE,
+}
+
+
+@pytest.fixture(autouse=True)
+def _clean_state():
+    get_settings.cache_clear()
+    reset_cache()
+    reset_semaphore()
+    yield
+    reset_cache()
+    reset_semaphore()
+
+
+@pytest.fixture
+def client() -> TestClient:
+    with TestClient(create_app()) as test_client:
+        yield test_client
