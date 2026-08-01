@@ -1,0 +1,26 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "name": "io.eldermind/astro",
+  "title": "Eldermind Astro Engine",
+  "description": "Eight esoteric systems computed deterministically on the Swiss Ephemeris: Western astrology, Vedic astrology (Jyotish), Human Design, Gene Keys, the Matrix of Destiny, BaZi Four Pillars, Pythagorean numerology and the draconic chart. Plus Animal Design for pets.",
+  "version": "1.0.0",
+  "websiteUrl": "https://eldermind.io/api",
+  "repository": {
+    "url": "https://github.com/eldermind/eldermind-astro-api",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://api.eldermind.io/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer token: your Eldermind API key (sk_live_...). Get one free at https://eldermind.io/api",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

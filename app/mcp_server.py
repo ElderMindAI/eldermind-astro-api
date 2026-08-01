@@ -1,0 +1,601 @@
+"""MCP server — the same engine, exposed as tools for language models.
+
+Mounted inside the same FastAPI process as the REST API and calling the same
+`app.service` functions. One deploy, one cache, one implementation of the credit
+and entitlement rules; MCP is a translation layer, not a second product.
+
+The design decisions that matter here are about *models*, not about HTTP:
+
+* **`detail: "summary"` by default.** A full profile is ~7 700 tokens. Handed to
+  a model as a tool result it crowds out the conversation before the model has
+  said anything. The summary is ~550 tokens and contains the conclusions a
+  reader actually asks for. A model that needs more can ask for more.
+* **`resolve_birth_data` is a separate tool.** A model has "Kraków", never
+  52.23/21.01. Without an explicit geocoding step every flow stalls at the first
+  question — so it is its own tool, free, and its description tells the model to
+  call it first.
+* **Readable names, not codes.** `"Manifesting Generator"`, not `"type_2"`. The
+  model should not need a lookup table to describe what it received.
+* **Errors carry instructions.** A 402 says "tell the user their quota is
+  exhausted and point them at the pricing page — do not invent a result",
+  because a model that receives a bare error code will otherwise hallucinate one.
+
+Tool descriptions are written for a model deciding whether to call them, which
+is a different genre from documentation written for a human reading a reference.
+"""
+
+from __future__ import annotations
+
+import functools
+import inspect
+import json
+import typing
+from typing import Any, Literal
+
+from mcp.server import MCPServer
+
+from eldermind_core import ENGINE_VERSION
+from eldermind_core.core.errors import EldermindCoreError
+from eldermind_core.knowledge import AVAILABLE, load as load_knowledge
+from eldermind_core.profile import ALL_SYSTEMS, credits_for
+
+from app.auth import ApiKeyRecord, assert_entitled, assert_has_credits, get_store
+from app.concurrency import run_calculation
+from app.errors import ApiError
+from app.schemas import Subject as SubjectModel
+from app.service import compute_single, compute as compute_bundle
+
+DetailLevel = Literal["summary", "standard", "full"]
+
+INSTRUCTIONS = """
+Eldermind Astro Engine — eight esoteric systems computed deterministically on
+the Swiss Ephemeris.
+
+Available: Western astrology, Vedic astrology (Jyotish), Human Design, Gene Keys,
+the Matrix of Destiny, BaZi (Four Pillars), Pythagorean numerology and the
+draconic chart. Plus Animal Design for dogs, cats and horses.
+
+How to use these tools well:
+
+1. If the user gives a place name rather than coordinates, call
+   `resolve_birth_data` first. Every chart tool needs latitude, longitude and an
+   IANA timezone.
+2. If the question touches more than two systems, call `get_complete_profile`
+   once instead of several single-system tools. It is cheaper and faster.
+3. Results default to a compact summary. Ask for `detail="standard"` only when
+   the user wants specific positions, and `detail="full"` only for whole
+   historical tables (the 100-year Dasha timeline, the Da Yun luck pillars).
+4. If a result carries `warnings`, relay them. An unknown birth time genuinely
+   makes the Ascendant, the houses and the Moon unreliable, and the user
+   deserves to know that rather than being given false precision.
+
+These are calculations, not predictions. Report what the systems say; do not
+present it as a statement about what will happen.
+""".strip()
+
+
+def _subject(
+    birth_date: str,
+    birth_time: str | None,
+    latitude: float | None,
+    longitude: float | None,
+    timezone: str | None,
+    birth_place: str | None = None,
+    gender: str | None = None,
+    full_name: str | None = None,
+    reference_date: str | None = None,
+) -> SubjectModel:
+    """Build and validate a subject, turning validation failures into readable text."""
+    try:
+        return SubjectModel(
+            birth_date=birth_date,
+            birth_time=birth_time,
+            birth_time_unknown=birth_time is None,
+            latitude=latitude,
+            longitude=longitude,
+            timezone=timezone,
+            birth_place=birth_place,
+            gender=gender,
+            full_name=full_name,
+            reference_date=reference_date,
+        )
+    except Exception as exc:
+        raise ApiError("INVALID_REQUEST", str(exc)) from exc
+
+
+def _render(payload: dict[str, Any]) -> str:
+    """Serialise a tool result.
+
+    JSON rather than prose: the model reads structure more reliably than a
+    paragraph, and the field names carry meaning the summary depends on.
+    """
+    return json.dumps(payload, ensure_ascii=False, indent=1, default=str)
+
+
+def build_mcp_server(api_key_resolver) -> MCPServer:
+    """Construct the MCP server.
+
+    Args:
+        api_key_resolver: Callable returning the `ApiKeyRecord` for the current
+            request. Injected rather than imported so the HTTP transport can
+            read the bearer token while the stdio transport uses a fixed key —
+            the tools themselves never learn which transport they are on.
+    """
+    server = MCPServer(
+        name="eldermind-astro",
+        title="Eldermind Astro Engine",
+        version=ENGINE_VERSION,
+        instructions=INSTRUCTIONS,
+        website_url="https://eldermind.io/api",
+    )
+
+    def tool(**options: Any):
+        """`server.tool`, but with failures rendered as text the model can act on.
+
+        An exception escaping a tool surfaces as an opaque protocol error, and a
+        model that receives one tends to invent a plausible answer instead. Every
+        tool therefore returns a readable explanation on failure — including what
+        the model should tell the user.
+        """
+
+        def decorator(func):
+            @functools.wraps(func)
+            async def safe(*args: Any, **kwargs: Any) -> str:
+                try:
+                    return await func(*args, **kwargs)
+                except Exception as exc:  # noqa: BLE001 - the model must see why
+                    return render_engine_error(exc)
+
+            # `from __future__ import annotations` leaves every annotation as a
+            # string. The SDK builds each tool's JSON schema from the signature,
+            # so the types must be resolved here — otherwise `Literal[...]`
+            # reaches Pydantic as unevaluated text and schema generation fails.
+            safe.__signature__ = inspect.signature(func, eval_str=True)
+            safe.__annotations__ = typing.get_type_hints(func)
+            return server.tool(**options)(safe)
+
+        return decorator
+
+    async def _guard(systems: list[str]) -> tuple[ApiKeyRecord, int]:
+        record: ApiKeyRecord = api_key_resolver()
+        credits = credits_for(systems)
+        assert_entitled(record, systems)
+        assert_has_credits(record, credits)
+        return record, credits
+
+    async def _run_system(system: str, subject: SubjectModel, detail: str) -> str:
+        record, credits = await _guard([system])
+        payload = await compute_single(subject, system, detail)
+        get_store().charge(record, credits)
+        payload["meta"]["credits_charged"] = credits
+        payload["meta"]["credits_remaining"] = record.credits_remaining
+        return _render(payload)
+
+    # ---------------------------------------------------------------- tools
+
+    @tool(
+        name="resolve_birth_data",
+        title="Resolve a place name to coordinates",
+        description=(
+            "Convert a birth place name into latitude, longitude and IANA "
+            "timezone. CALL THIS FIRST whenever the user gives a city or country "
+            "instead of coordinates — every chart tool requires coordinates and "
+            "a timezone, and guessing them produces a wrong chart. Free."
+        ),
+    )
+    async def resolve_birth_data(place: str) -> str:
+        from datetime import date, time
+
+        from eldermind_core.services.geocoder import resolve_location_and_time
+
+        resolved = await run_calculation(
+            resolve_location_and_time,
+            birth_place=place,
+            birth_date=date(2000, 1, 1),
+            birth_time=time(12, 0),
+        )
+        return _render(
+            {
+                "query": place,
+                "latitude": resolved.latitude,
+                "longitude": resolved.longitude,
+                "timezone": resolved.timezone,
+            }
+        )
+
+    @tool(
+        name="get_planetary_positions",
+        title="Planetary positions at a moment",
+        description=(
+            "Positions of the Sun, Moon, planets and lunar nodes at any date and "
+            "time, optionally with the Ascendant, Midheaven and house cusps. "
+            "Use for questions about the CURRENT or a HISTORICAL sky — it needs "
+            "no birth data. 1 credit."
+        ),
+    )
+    async def get_planetary_positions(
+        datetime_utc: str,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        zodiac: Literal["tropical", "sidereal", "draconic"] = "tropical",
+    ) -> str:
+        from app.routers.tools import _parse_instant, _positions
+
+        record, _ = await _guard([])
+        assert_has_credits(record, 1)
+        result = await run_calculation(
+            _positions,
+            _parse_instant(datetime_utc),
+            None,
+            zodiac,
+            latitude,
+            longitude,
+            "placidus",
+        )
+        get_store().charge(record, 1)
+        return _render(result)
+
+    def _register_system_tool(
+        system: str, tool_name: str, title: str, description: str
+    ) -> None:
+        async def chart_tool(
+            birth_date: str,
+            birth_time: str | None = None,
+            latitude: float | None = None,
+            longitude: float | None = None,
+            timezone: str | None = None,
+            birth_place: str | None = None,
+            gender: Literal["male", "female"] | None = None,
+            full_name: str | None = None,
+            reference_date: str | None = None,
+            detail: DetailLevel = "summary",
+        ) -> str:
+            subject = _subject(
+                birth_date, birth_time, latitude, longitude, timezone,
+                birth_place, gender, full_name, reference_date,
+            )
+            return await _run_system(system, subject, detail)
+
+        chart_tool.__name__ = tool_name
+        tool(name=tool_name, title=title, description=description)(chart_tool)
+
+    _register_system_tool(
+        "western", "get_western_chart", "Western natal chart",
+        "Tropical natal chart: planetary positions by sign and house, Placidus "
+        "house cusps, Ascendant, Midheaven and Ptolemaic aspects. 1 credit.",
+    )
+    _register_system_tool(
+        "vedic", "get_vedic_chart", "Vedic chart (Jyotish)",
+        "Jyotish: sidereal Lahiri positions, the 27 nakshatras with padas, the "
+        "current Vimshottari Dasha and antardasha, Sade Sati status and the "
+        "Avakahada Chakra. Use for questions about Indian astrology or about "
+        "life periods. 2 credits.",
+    )
+    _register_system_tool(
+        "human_design", "get_human_design", "Human Design chart",
+        "Human Design: aura type, strategy, inner authority, profile, definition, "
+        "defined and open centres, channels, gates and the incarnation cross. "
+        "The Design moment is solved exactly rather than approximated as 88 days "
+        "before birth. 1 credit.",
+    )
+    _register_system_tool(
+        "gene_keys", "get_gene_keys", "Gene Keys profile",
+        "Hologenetic profile: the Activation sequence (Life's Work, Evolution, "
+        "Radiance, Purpose), plus the Venus and Pearl sequences. 1 credit.",
+    )
+    _register_system_tool(
+        "matrix", "get_matrix_of_destiny", "Matrix of Destiny",
+        "Matrix of Destiny: the core vertices with their arcana, the karmic, "
+        "wealth and relationship lines, Personal Destiny 40 and the decade "
+        "timeline. 1 credit.",
+    )
+    _register_system_tool(
+        "bazi", "get_bazi", "BaZi Four Pillars",
+        "BaZi (Chinese Four Pillars): the four pillars with stems and branches, "
+        "the Day Master, the Ten Gods, the five-element balance, the Useful God "
+        "and the Da Yun luck pillars. Supply gender — it decides the direction "
+        "of the luck pillars. 1 credit.",
+    )
+    _register_system_tool(
+        "numerology", "get_numerology", "Pythagorean numerology",
+        "Life Path, Day Number and Personal Year from the birth date; Expression, "
+        "Soul Urge, Personality and Maturity additionally require full_name. "
+        "Master numbers 11, 22 and 33 are preserved. 1 credit.",
+    )
+    _register_system_tool(
+        "draconic", "get_draconic_chart", "Draconic chart",
+        "The draconic chart: the zodiac rotated so that 0° Aries falls on the "
+        "True North Node. Used for questions about soul purpose. 1 credit.",
+    )
+
+    @tool(
+        name="get_complete_profile",
+        title="All eight systems at once",
+        description=(
+            "Computes every requested system in a single call. USE THIS when the "
+            "question touches more than two systems — it costs 6 credits instead "
+            "of the 9 the systems cost separately, and it is faster because the "
+            "ephemeris work is shared.\n\n"
+            "If one system fails, the others still return; the failure appears in "
+            "meta.errors. 6 credits for all eight."
+        ),
+    )
+    async def get_complete_profile(
+        birth_date: str,
+        birth_time: str | None = None,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        timezone: str | None = None,
+        birth_place: str | None = None,
+        gender: Literal["male", "female"] | None = None,
+        full_name: str | None = None,
+        reference_date: str | None = None,
+        systems: list[str] | None = None,
+        detail: DetailLevel = "summary",
+    ) -> str:
+        subject = _subject(
+            birth_date, birth_time, latitude, longitude, timezone,
+            birth_place, gender, full_name, reference_date,
+        )
+        requested = list(systems) if systems else list(ALL_SYSTEMS)
+        record, credits = await _guard(requested)
+        payload = await compute_bundle(subject, requested, detail)
+        get_store().charge(record, credits)
+        payload["meta"]["credits_charged"] = credits
+        payload["meta"]["credits_remaining"] = record.credits_remaining
+        return _render(payload)
+
+    @tool(
+        name="get_animal_design",
+        title="Animal Design for a pet",
+        description=(
+            "Animal Design for a dog, cat or horse — a 15-gate mammalian system. "
+            "Unlike the human chart, the Design moment is computed from the Moon. "
+            "2 credits."
+        ),
+    )
+    async def get_animal_design(
+        birth_date: str,
+        birth_time: str,
+        timezone: str,
+        species: Literal["dog", "cat", "horse", "other"] = "dog",
+    ) -> str:
+        from datetime import date as _date, time as _time
+
+        from eldermind_core.services.animal_design import (
+            compute_animal_design_from_birth,
+        )
+
+        record, _ = await _guard([])
+        assert_has_credits(record, 2)
+        result = await run_calculation(
+            compute_animal_design_from_birth,
+            birth_date=_date.fromisoformat(birth_date),
+            birth_time=_time.fromisoformat(birth_time),
+            timezone_name=timezone,
+        )
+        get_store().charge(record, 2)
+        return _render({"species": species, "animal_design": result})
+
+    @tool(
+        name="lookup_knowledge",
+        title="Look up a description",
+        description=(
+            "Read the description of a specific Human Design gate, channel, line, "
+            "centre, type, authority or profile, or of a Gene Key. Use after a "
+            "chart tool when the user asks what one of the returned items means. "
+            f"Sets: {', '.join(sorted(AVAILABLE))}. 1 credit."
+        ),
+    )
+    async def lookup_knowledge(knowledge_set: str, key: str) -> str:
+        record, _ = await _guard([])
+        assert_has_credits(record, 1)
+
+        if knowledge_set not in AVAILABLE:
+            raise ApiError(
+                "UNKNOWN_KNOWLEDGE_KEY",
+                f"Unknown set {knowledge_set!r}. Available: {', '.join(sorted(AVAILABLE))}.",
+            )
+        entries = load_knowledge(knowledge_set)
+        if key not in entries:
+            sample = ", ".join(list(entries)[:8])
+            raise ApiError(
+                "UNKNOWN_KNOWLEDGE_KEY",
+                f"No entry {key!r} in {knowledge_set!r}. Keys look like: {sample}.",
+            )
+        get_store().charge(record, 1)
+        return _render({"set": knowledge_set, "key": key, "entry": entries[key]})
+
+    @tool(
+        name="get_usage",
+        title="Credit balance",
+        description=(
+            "How many credits remain on the current key. Call this if a request "
+            "was refused for lack of credits, so you can tell the user precisely "
+            "where they stand. Free."
+        ),
+    )
+    async def get_usage() -> str:
+        record: ApiKeyRecord = api_key_resolver()
+        return _render(
+            {
+                "plan": record.plan,
+                "credits_limit": record.credits_limit,
+                "credits_used": record.credits_used,
+                "credits_remaining": record.credits_remaining,
+                "rate_limit_rpm": record.rate_limit_rpm,
+            }
+        )
+
+    # ------------------------------------------------------------ resources
+
+    @server.resource(
+        "eldermind://systems",
+        name="System catalogue",
+        description="Every available system, what it returns and what it costs.",
+        mime_type="application/json",
+    )
+    async def systems_resource() -> str:
+        from app.routers.tools import _SYSTEM_DESCRIPTIONS
+
+        return _render(
+            {
+                "engine_version": ENGINE_VERSION,
+                "systems": [
+                    {
+                        "key": key,
+                        "credits": credits_for([key]),
+                        "description": _SYSTEM_DESCRIPTIONS[key],
+                    }
+                    for key in ALL_SYSTEMS
+                ],
+                "bundle_credits": credits_for(ALL_SYSTEMS),
+                "detail_levels": ["summary", "standard", "full"],
+            }
+        )
+
+    @server.resource(
+        "eldermind://methodology",
+        name="Methodology",
+        description="How the numbers are produced, and where they stop being reliable.",
+        mime_type="text/markdown",
+    )
+    async def methodology_resource() -> str:
+        return METHODOLOGY
+
+    # -------------------------------------------------------------- prompts
+
+    @server.prompt(
+        name="natal_reading",
+        title="Full natal reading",
+        description="Read one person across all eight systems and find the through-line.",
+    )
+    async def natal_reading(
+        birth_date: str, birth_place: str, birth_time: str = ""
+    ) -> str:
+        return (
+            f"Prepare a natal reading for someone born on {birth_date}"
+            f"{f' at {birth_time}' if birth_time else ' (birth time unknown)'} "
+            f"in {birth_place}.\n\n"
+            "Steps:\n"
+            "1. Call `resolve_birth_data` for the coordinates and timezone.\n"
+            "2. Call `get_complete_profile` once — do not call the systems "
+            "separately.\n"
+            "3. Look for what several systems agree on. A theme that appears in "
+            "Human Design, BaZi and the Vedic chart independently is worth more "
+            "than any single striking detail.\n"
+            "4. Name the contradictions too. Where systems disagree, say so "
+            "rather than smoothing it over.\n"
+            "5. If `warnings` are present, state the limitation plainly before "
+            "the reading, not as a footnote after it.\n\n"
+            "Write for someone who has never heard of these systems. Explain "
+            "every term the first time it appears. Describe what the systems say, "
+            "not what will happen."
+        )
+
+    @server.prompt(
+        name="timing_advice",
+        title="Timing question",
+        description="Answer a 'when' question using the time-based systems.",
+    )
+    async def timing_advice(birth_date: str, birth_place: str, question: str) -> str:
+        return (
+            f"The user asks: {question}\n\n"
+            f"Born {birth_date} in {birth_place}.\n\n"
+            "Use the systems that actually carry time: the Vimshottari Dasha and "
+            "Sade Sati from the Vedic chart, the Da Yun luck pillars from BaZi, "
+            "the Personal Year from numerology, and the decade from the Matrix.\n"
+            "Call `get_complete_profile` with "
+            "`systems=['vedic','bazi','numerology','matrix']` and "
+            "`detail='standard'`.\n\n"
+            "Give the user the periods with their dates and say what each system "
+            "associates with them. Be explicit that these are traditional "
+            "interpretive frameworks, not forecasts — and do not let the framing "
+            "of the question push you into predicting an outcome."
+        )
+
+    @server.prompt(
+        name="compatibility_brief",
+        title="Compare two people",
+        description="Compare two charts across systems.",
+    )
+    async def compatibility_brief(
+        first_birth_date: str,
+        first_birth_place: str,
+        second_birth_date: str,
+        second_birth_place: str,
+    ) -> str:
+        return (
+            f"Compare two people:\n"
+            f"  A: born {first_birth_date} in {first_birth_place}\n"
+            f"  B: born {second_birth_date} in {second_birth_place}\n\n"
+            "Resolve both places, then call `get_complete_profile` once per "
+            "person.\n\n"
+            "Compare where comparison is meaningful: Human Design types and "
+            "authorities (how each decides), BaZi element balance (what each "
+            "brings and lacks), Vedic Moon signs and nakshatras, numerology Life "
+            "Paths.\n\n"
+            "Describe differences as differences, not as problems. Two people "
+            "with opposite element balances are not incompatible — write about "
+            "what each would need to understand about the other."
+        )
+
+    return server
+
+
+METHODOLOGY = """
+# Eldermind Astro Engine — methodology
+
+**Ephemeris.** Swiss Ephemeris (`pyswisseph 2.10.3.2`), geocentric positions,
+computed locally. No third-party astrology API is involved in any result.
+
+**Determinism.** Every calculation is a pure function of its inputs. Pin
+`reference_date` and the same subject returns the same numbers indefinitely.
+23 golden fixtures fail the build if any number moves.
+
+**Human Design.** The Design moment is the exact solution of "the Sun 88° before
+birth", found by Newton-Raphson — not the 88-day approximation many calculators
+use. Wheel: Rave Mandala from gate 41 at 302.0° (02° Aquarius); a gate spans
+5.625°, a line 0.9375°. Earth = Sun + 180°. The node is the True Node.
+
+**Vedic.** Lahiri (Chitra Paksha) ayanamsa, Whole Sign houses, 27 nakshatras
+with padas. Vimshottari Dasha projected over 100 years with antardashas.
+Sade Sati located by searching Saturn's actual sign ingresses, not by
+approximating 2.5 years per sign.
+
+**BaZi.** Solar terms via `cnlunar`. Da Yun direction follows the year pillar
+polarity and gender; if gender is not supplied, the forward direction is assumed
+and the response says so.
+
+**Western.** Placidus houses, Ptolemaic aspects within an 8° orb.
+
+## Where the numbers stop being reliable
+
+- **No birth time.** 12:00 local is assumed. The Ascendant, the house cusps, the
+  BaZi hour pillar and the Moon's position become unreliable. Always flagged in
+  `warnings`.
+- **Beyond the polar circles.** Placidus is mathematically undefined past roughly
+  66.5° latitude — the diurnal arc does not divide. The Western chart returns an
+  error there; the Vedic chart still works, because Whole Sign is defined
+  everywhere.
+- **Daylight-saving transitions.** A local time inside a spring gap never
+  happened; one inside an autumn overlap happened twice. Both are refused rather
+  than silently resolved to a guess.
+- **Date range.** 1800-01-01 to 2200-12-31. Outside it the engine refuses rather
+  than returning a number nobody has validated.
+""".strip()
+
+
+def render_engine_error(exc: Exception) -> str:
+    """Turn an exception into something a model can act on.
+
+    A bare error code makes a model invent a plausible chart instead. Each of
+    these says what went wrong AND what to do about it.
+    """
+    if isinstance(exc, ApiError):
+        payload = {"error": exc.code, "message": exc.message, **exc.extra}
+    elif isinstance(exc, EldermindCoreError):
+        payload = {"error": exc.code, "message": exc.message, "field": exc.field}
+    else:
+        payload = {"error": "CALCULATION_ERROR", "message": str(exc)}
+    return _render(payload)

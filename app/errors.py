@@ -24,20 +24,24 @@ from app.config import get_settings
 
 #: Engine error code -> HTTP status. Anything unmapped is a 500, which is the
 #: honest answer: we did not anticipate it.
+#:
+#: Written as integers on purpose. Starlette renamed its 422 constant and
+#: deprecated the old spelling; the number has not changed since RFC 4918 and
+#: never will, so it is the more stable thing to depend on.
 _STATUS_BY_CODE: dict[str, int] = {
-    "INVALID_REQUEST": status.HTTP_400_BAD_REQUEST,
-    "INVALID_API_KEY": status.HTTP_401_UNAUTHORIZED,
-    "INSUFFICIENT_CREDITS": status.HTTP_402_PAYMENT_REQUIRED,
-    "SYSTEM_NOT_ENTITLED": status.HTTP_403_FORBIDDEN,
-    "UNKNOWN_KNOWLEDGE_KEY": status.HTTP_404_NOT_FOUND,
-    "INVALID_TIMEZONE": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "AMBIGUOUS_LOCAL_TIME": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "DATE_OUT_OF_RANGE": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "GEOCODING_FAILED": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "HOUSE_SYSTEM_UNAVAILABLE": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "RATE_LIMITED": status.HTTP_429_TOO_MANY_REQUESTS,
-    "SERVICE_BUSY": status.HTTP_503_SERVICE_UNAVAILABLE,
-    "CALCULATION_ERROR": status.HTTP_500_INTERNAL_SERVER_ERROR,
+    "INVALID_REQUEST": 400,
+    "INVALID_API_KEY": 401,
+    "INSUFFICIENT_CREDITS": 402,
+    "SYSTEM_NOT_ENTITLED": 403,
+    "UNKNOWN_KNOWLEDGE_KEY": 404,
+    "INVALID_TIMEZONE": 422,
+    "AMBIGUOUS_LOCAL_TIME": 422,
+    "DATE_OUT_OF_RANGE": 422,
+    "GEOCODING_FAILED": 422,
+    "HOUSE_SYSTEM_UNAVAILABLE": 422,
+    "RATE_LIMITED": 429,
+    "SERVICE_BUSY": 503,
+    "CALCULATION_ERROR": 500,
 }
 
 #: Slug used to build the documentation link for each code.

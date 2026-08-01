@@ -93,6 +93,17 @@ def create_app() -> FastAPI:
     app.include_router(systems.router)
     app.include_router(tools.router)
 
+    # MCP lives in this same process, over the same engine and the same cache.
+    # Optional at import time so the REST service still starts if the MCP SDK
+    # is not installed — useful for a minimal deployment, and it keeps the test
+    # suite runnable without it.
+    try:
+        from app.mcp_mount import make_authenticated_mcp_app
+
+        app.mount("/mcp", make_authenticated_mcp_app())
+    except ImportError:  # pragma: no cover - exercised only without the SDK
+        pass
+
     @app.get("/health", response_model=HealthResponse, tags=["meta"], summary="Liveness")
     async def health() -> HealthResponse:
         return HealthResponse(
