@@ -31,11 +31,16 @@ from argon2.exceptions import VerifyMismatchError
 
 from app.config import get_settings
 from app.errors import ApiError
+from app.storage import SupabaseUnavailable, get_storage
 
 _hasher = PasswordHasher()
 
 #: Wildcard entitlement: every system.
 ALL_ENTITLEMENTS = "*"
+
+#: How many usage events stay in memory. Only a fallback view for when there is
+#: no database — the authoritative history lives in `usage_events`.
+_USAGE_MEMORY_LIMIT = 1_000
 
 #: Plan -> (monthly credits, requests per minute, entitlements). Mirrors §5.3.
 PLANS: dict[str, dict[str, Any]] = {
@@ -79,6 +84,12 @@ class ApiKeyRecord:
     rate_limit_rpm: int = 10
     revoked_at: datetime | None = None
     last_used_at: datetime | None = None
+    #: Owning Supabase Auth account. None for keys minted by the operator
+    #: console before they are handed to anyone (§6.5).
+    user_id: str | None = None
+    created_at: datetime = field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
 
     @property
     def credits_remaining(self) -> int:
@@ -100,6 +111,10 @@ class UsageEvent:
     duration_ms: int
     status_code: int
     request_id: str
+    #: 'rest' or 'mcp'. The share of traffic arriving over MCP is the single
+    #: number that decides whether to invest in MCP directories or in SEO for
+    #: the REST API (§6.5), so it has to be recorded, not inferred later.
+    channel: str = "rest"
     created_at: datetime = field(
         default_factory=lambda: datetime.now(timezone.utc)
     )
@@ -124,6 +139,7 @@ class KeyStore:
         plan: str = "free",
         entitlements: list[str] | None = None,
         raw_key: str | None = None,
+        user_id: str | None = None,
     ) -> tuple[str, ApiKeyRecord]:
         """Return (plaintext key, record). The plaintext is never stored."""
         settings = PLANS.get(plan, PLANS["free"])
@@ -139,9 +155,28 @@ class KeyStore:
             ),
             credits_limit=settings["credits"],
             rate_limit_rpm=settings["rate_limit_rpm"],
+            user_id=user_id,
         )
         self._by_lookup[key_lookup_hash(raw)] = record
         return raw, record
+
+    def get_by_id(self, key_id: str) -> ApiKeyRecord | None:
+        """Find a record by its id, without the plaintext key.
+
+        Used by the OAuth provider, which stores a key id against each issued
+        token and never sees the key itself again.
+        """
+        return next(
+            (r for r in self._by_lookup.values() if r.key_id == key_id), None
+        )
+
+    def for_user(self, user_id: str) -> list[ApiKeyRecord]:
+        """Every key owned by one account, newest first — the dashboard list."""
+        return sorted(
+            (r for r in self._by_lookup.values() if r.user_id == user_id),
+            key=lambda r: r.created_at,
+            reverse=True,
+        )
 
     def verify(self, raw_key: str) -> ApiKeyRecord | None:
         record = self._by_lookup.get(key_lookup_hash(raw_key))
@@ -158,6 +193,25 @@ class KeyStore:
         record = self._by_lookup.get(key_lookup_hash(raw_key))
         if record is None:
             return False
+        return self.revoke_record(record)
+
+    def revoke_by_id(self, key_id: str) -> bool:
+        """Revoke without the plaintext.
+
+        This is the path the dashboard and the operator console take: nobody
+        holds the key any more, by design — it was shown once and never stored.
+        Revoking therefore has to work from the id alone.
+        """
+        record = self.get_by_id(key_id)
+        if record is None:
+            return False
+        return self.revoke_record(record)
+
+    def revoke_record(self, record: ApiKeyRecord) -> bool:
+        """Single place where revocation actually happens, so the persistent
+        subclass has one method to write through instead of two."""
+        if record.revoked_at is not None:
+            return False
         record.revoked_at = datetime.now(timezone.utc)
         return True
 
@@ -166,6 +220,11 @@ class KeyStore:
 
     def record_usage(self, event: UsageEvent) -> None:
         self.usage_events.append(event)
+        # A long-running process would otherwise grow this list forever. The
+        # durable copy is in Postgres; what is kept here is only the recent
+        # window `/v1/meta/usage` reads when there is no database.
+        if len(self.usage_events) > _USAGE_MEMORY_LIMIT:
+            del self.usage_events[:-_USAGE_MEMORY_LIMIT]
 
     def check_rate_limit(self, record: ApiKeyRecord) -> None:
         """Sliding one-minute window, per key.
@@ -189,15 +248,206 @@ class KeyStore:
         self._rate_window[record.key_id] = window
 
 
+class PersistentKeyStore(KeyStore):
+    """`KeyStore` whose contents survive a restart, backed by Supabase.
+
+    **Reads never touch the network.** Every key is loaded into memory once at
+    startup and verification stays exactly as fast as it was — a hash lookup and
+    one argon2id check. This matters more than it looks: `verify` sits in the
+    hot path of every single request, including MCP, and is called from
+    synchronous code. Reaching for Postgres there would put blocking I/O on the
+    event loop of a one-vCPU box.
+
+    **Writes are deferred, and always in the customer's favour.** A credit
+    charge lands in memory immediately and is written a few seconds later.
+    A hard crash therefore loses charges, never invents them — the failure mode
+    is us undercharging, which is the correct direction for that risk. Minting
+    and revoking are the exceptions: those are rare and consequential, so they
+    are written before the caller is told they succeeded.
+
+    **One process.** Because the in-memory map is authoritative for reads, a
+    second replica would not see keys minted by the first. That is fine for the
+    deployment this is built for (single PM2 process, §2.5) and is the thing to
+    fix first if a second replica is ever added.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        #: Records whose counters moved since the last flush.
+        self._dirty: set[str] = set()
+        #: Usage events not yet written.
+        self._pending_events: list[UsageEvent] = []
+
+    # --- Loading --------------------------------------------------------
+
+    async def load(self) -> int:
+        """Pull every key into memory. Called once, at startup."""
+        storage = get_storage()
+        if storage is None:
+            return 0
+        rows = await storage.select("api_keys", {"select": "*"})
+        for row in rows:
+            record = ApiKeyRecord(
+                key_id=row["key_id"],
+                key_prefix=row["key_prefix"],
+                key_hash=row["key_hash"],
+                name=row["name"],
+                plan=row["plan"],
+                entitlements=list(row.get("entitlements") or []),
+                credits_limit=row["credits_limit"],
+                credits_used=row["credits_used"],
+                rate_limit_rpm=row["rate_limit_rpm"],
+                revoked_at=_parse_ts(row.get("revoked_at")),
+                last_used_at=_parse_ts(row.get("last_used_at")),
+                user_id=row.get("user_id"),
+                created_at=_parse_ts(row.get("created_at")) or datetime.now(timezone.utc),
+            )
+            self._by_lookup[row["key_lookup"]] = record
+        return len(rows)
+
+    # --- Mutations ------------------------------------------------------
+
+    async def create_persistent(
+        self,
+        name: str = "default",
+        plan: str = "free",
+        entitlements: list[str] | None = None,
+        user_id: str | None = None,
+    ) -> tuple[str, ApiKeyRecord]:
+        """Mint a key and write it before returning it.
+
+        Deliberately not a deferred write. Handing someone a key that is not yet
+        in the database means a restart in the next few seconds silently revokes
+        the thing they just copied out of a one-time reveal screen.
+        """
+        raw, record = self.create(
+            name=name, plan=plan, entitlements=entitlements, user_id=user_id
+        )
+        storage = get_storage()
+        if storage is None:
+            raise SupabaseUnavailable(
+                "Cannot mint a key without durable storage: it would disappear "
+                "on the next restart."
+            )
+        try:
+            await storage.insert("api_keys", [_row_for(record, key_lookup_hash(raw))])
+        except Exception:
+            # Do not leave a working key in memory that no database knows about.
+            self._by_lookup.pop(key_lookup_hash(raw), None)
+            raise
+        return raw, record
+
+    async def revoke_persistent(self, key_id: str) -> bool:
+        """Revoke and write it through before reporting success.
+
+        Revocation is a security action. Reporting it done while it is still
+        sitting in a buffer would be a lie with consequences.
+        """
+        if not self.revoke_by_id(key_id):
+            return False
+        storage = get_storage()
+        if storage is not None:
+            record = self.get_by_id(key_id)
+            assert record is not None and record.revoked_at is not None
+            await storage.update(
+                "api_keys",
+                {"key_id": f"eq.{key_id}"},
+                {"revoked_at": record.revoked_at.isoformat()},
+            )
+        return True
+
+    def charge(self, record: ApiKeyRecord, credits: int) -> None:
+        super().charge(record, credits)
+        self._dirty.add(record.key_id)
+
+    def verify(self, raw_key: str) -> ApiKeyRecord | None:
+        record = super().verify(raw_key)
+        if record is not None:
+            self._dirty.add(record.key_id)
+        return record
+
+    def record_usage(self, event: UsageEvent) -> None:
+        super().record_usage(event)
+        self._pending_events.append(event)
+
+    # --- Flushing -------------------------------------------------------
+
+    async def flush(self) -> None:
+        """Write buffered counters and events. Safe to call when idle."""
+        storage = get_storage()
+        if storage is None:
+            return
+
+        events, self._pending_events = self._pending_events, []
+        dirty, self._dirty = self._dirty, set()
+
+        for key_id in dirty:
+            record = self.get_by_id(key_id)
+            if record is None:
+                continue
+            patch: dict[str, Any] = {"credits_used": record.credits_used}
+            if record.last_used_at is not None:
+                patch["last_used_at"] = record.last_used_at.isoformat()
+            await storage.update("api_keys", {"key_id": f"eq.{key_id}"}, patch)
+
+        if events:
+            await storage.insert(
+                "usage_events",
+                [
+                    {
+                        "api_key_id": e.api_key_id,
+                        "endpoint": e.endpoint,
+                        "system": e.system,
+                        "channel": e.channel,
+                        "credits": e.credits,
+                        "cached": e.cached,
+                        "duration_ms": e.duration_ms,
+                        "status_code": e.status_code,
+                        "request_id": e.request_id,
+                        "created_at": e.created_at.isoformat(),
+                    }
+                    for e in events
+                ],
+            )
+
+
+def _parse_ts(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _row_for(record: ApiKeyRecord, key_lookup: str) -> dict[str, Any]:
+    return {
+        "key_id": record.key_id,
+        "user_id": record.user_id,
+        "key_prefix": record.key_prefix,
+        "key_hash": record.key_hash,
+        "key_lookup": key_lookup,
+        "name": record.name,
+        "plan": record.plan,
+        "entitlements": record.entitlements,
+        "credits_limit": record.credits_limit,
+        "credits_used": record.credits_used,
+        "rate_limit_rpm": record.rate_limit_rpm,
+        "created_at": record.created_at.isoformat(),
+    }
+
+
 _store: KeyStore | None = None
 
 
 def get_store() -> KeyStore:
-    """Singleton store, seeded with the development key outside production."""
+    """Singleton store, seeded with the development key outside production.
+
+    Which implementation you get depends only on whether Supabase is
+    configured, so tests and local runs keep the exact in-memory behaviour they
+    had before persistence existed.
+    """
     global _store
     if _store is None:
-        _store = KeyStore()
         settings = get_settings()
+        _store = PersistentKeyStore() if get_storage() is not None else KeyStore()
         if not settings.is_production:
             _store.create(
                 name="development",

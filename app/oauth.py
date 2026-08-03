@@ -288,10 +288,7 @@ class EldermindOAuthProvider:
         if key_id is None:
             return None
 
-        store = get_store()
-        record = next(
-            (r for r in store._by_lookup.values() if r.key_id == key_id), None
-        )
+        record = get_store().get_by_id(key_id)
         if record is None or record.revoked_at is not None:
             return None
         return entitlements_for_scopes(record, access.scopes)

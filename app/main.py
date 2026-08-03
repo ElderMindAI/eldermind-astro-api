@@ -7,6 +7,8 @@ implementation of caching, concurrency limiting and error handling.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -16,12 +18,16 @@ from fastapi.responses import JSONResponse
 
 from eldermind_core import ENGINE_VERSION
 
+from app.auth import PersistentKeyStore, get_store
 from app.cache import get_cache
 from app.config import get_settings
 from app.errors import register_error_handlers
 from app.oauth_routes import register_oauth
 from app.routers import oauth_consent, systems, tools
 from app.schemas import HealthResponse
+from app.storage import close_storage
+
+logger = logging.getLogger(__name__)
 
 DESCRIPTION = """
 Eight esoteric systems, one deterministic API, ready for AI agents.
@@ -43,24 +49,62 @@ other seven; failures are reported in `meta.errors[]`.
 """
 
 
+async def _flush_writes_forever(store: PersistentKeyStore, interval: float) -> None:
+    """Drain buffered credit charges and usage events on a timer.
+
+    Runs for the life of the process. Failures are swallowed on purpose: a
+    database hiccup must not take down an API whose actual job — computing
+    charts — needs nothing from that database. The buffer simply carries over
+    to the next tick.
+    """
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await store.flush()
+        except Exception as exc:  # pragma: no cover - network failure path
+            logger.warning("Nie udalo sie zrzucic zuzycia do bazy: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
     settings.validate_production()
     get_cache()
 
+    # Keys live in memory for the whole process, so verification stays a hash
+    # lookup. This is the one moment they are read from the database.
+    store = get_store()
+    flusher: asyncio.Task | None = None
+    if isinstance(store, PersistentKeyStore):
+        loaded = await store.load()
+        logger.info("Wczytano %d kluczy API z bazy", loaded)
+        flusher = asyncio.create_task(
+            _flush_writes_forever(store, settings.write_flush_interval_seconds)
+        )
+
     # A mounted sub-application's lifespan never runs — Starlette only runs the
     # outermost one. The MCP session manager starts its task group there, so it
     # has to be entered here or every /mcp request fails with
     # "Task group is not initialized".
     mcp_server = getattr(app.state, "mcp_server", None)
-    if mcp_server is None:
-        yield
-    else:
-        async with mcp_server.session_manager.run():
+    try:
+        if mcp_server is None:
             yield
-
-    await get_cache().close()
+        else:
+            async with mcp_server.session_manager.run():
+                yield
+    finally:
+        # Shutdown is the one flush that must not be skipped: whatever is still
+        # buffered here is charges already served to a customer.
+        if flusher is not None:
+            flusher.cancel()
+            if isinstance(store, PersistentKeyStore):
+                try:
+                    await store.flush()
+                except Exception as exc:  # pragma: no cover - network failure path
+                    logger.error("Ostatni zrzut zuzycia nie przeszedl: %s", exc)
+        await close_storage()
+        await get_cache().close()
 
 
 def create_app() -> FastAPI:

@@ -53,6 +53,19 @@ class Settings(BaseSettings):
     #: static development key. Lets the whole API be tested without Redis.
     use_redis: bool = False
 
+    #: Durable home for keys, usage metrics and OAuth registrations. Empty means
+    #: memory-only — fine for tests and local work, fatal in production, where
+    #: every `pm2 restart` would otherwise revoke every customer's key.
+    supabase_url: str = ""
+    supabase_service_role_key: str = ""
+
+    #: How long a credit charge or usage event may sit in memory before being
+    #: written. Credits are counted in memory and flushed behind the request
+    #: because a database round-trip in the hot path costs more than the whole
+    #: calculation does (§2.5). The trade: a hard crash loses at most this many
+    #: seconds of charges, always in the customer's favour.
+    write_flush_interval_seconds: float = 5.0
+
     # --- Cache TTLs (§2.4) ---
     #: Time-invariant systems (Human Design, Gene Keys, BaZi, Matrix, natal).
     cache_ttl_static_seconds: int = 60 * 60 * 24 * 30
@@ -76,6 +89,12 @@ class Settings(BaseSettings):
             )
         if self.base_url.startswith("http://"):
             problems.append("ELDERMIND_BASE_URL must be https in production")
+        if not self.supabase_url or not self.supabase_service_role_key:
+            problems.append(
+                "ELDERMIND_SUPABASE_URL and ELDERMIND_SUPABASE_SERVICE_ROLE_KEY "
+                "must be set in production (without them every restart silently "
+                "invalidates every customer's API key)"
+            )
         if problems:
             raise RuntimeError("Refusing to start: " + "; ".join(problems))
 
