@@ -72,6 +72,12 @@ class Settings(BaseSettings):
     #: Systems that move with the reference date — expire at midnight UTC.
     cache_ttl_dated_seconds: int = 60 * 60 * 24
 
+    #: Credential for `/admin/*`, held only by the Next.js server. Separate from
+    #: any `sk_live_` key on purpose: a customer key must never be able to mint
+    #: or revoke other customers' keys, however wide its plan. Empty means the
+    #: admin router refuses everything — deny by default.
+    admin_api_key: str = ""
+
     # --- Development convenience ---
     #: Accepted as a bearer token when env != production. Never used in
     #: production: `Settings.validate_production()` rejects it outright.

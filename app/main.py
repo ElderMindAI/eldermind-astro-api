@@ -23,7 +23,7 @@ from app.cache import get_cache
 from app.config import get_settings
 from app.errors import register_error_handlers
 from app.oauth_routes import register_oauth
-from app.routers import oauth_consent, systems, tools
+from app.routers import admin, oauth_consent, systems, tools
 from app.schemas import HealthResponse
 from app.storage import close_storage
 
@@ -149,6 +149,9 @@ def create_app() -> FastAPI:
     app.include_router(systems.router)
     app.include_router(tools.router)
     app.include_router(oauth_consent.router)
+    # Behind a credential only the Next.js server holds. Kept out of the public
+    # OpenAPI schema: customers have no business discovering it exists.
+    app.include_router(admin.router)
 
     # OAuth 2.1: authorization server metadata, /authorize, /token, dynamic
     # client registration, revocation and protected resource metadata. Without
