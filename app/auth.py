@@ -52,9 +52,11 @@ PLANS: dict[str, dict[str, Any]] = {
 }
 
 
-#: Usage thresholds that earn the customer an email (§5.6). Fractions of the
-#: credit limit, checked where credits are already being counted.
-USAGE_ALERT_THRESHOLDS = (0.8, 1.0)
+#: Usage thresholds that earn the customer an email (§5.6), as whole percents.
+#: Checked where credits are already being counted, not by a second monitoring
+#: system watching from outside. Integers rather than fractions because they are
+#: persisted and compared for membership, and 0.8 is not always 0.8.
+USAGE_ALERT_THRESHOLDS = (80, 100)
 
 
 def add_month(moment: datetime) -> datetime:
@@ -125,10 +127,12 @@ class ApiKeyRecord:
     #: than a monthly one.
     period_start: datetime | None = None
     period_end: datetime | None = None
-    #: Thresholds already emailed about in the current period, as fractions.
+    #: Thresholds already emailed about in the current period, as percents.
     #: Cleared when the period rolls, which is what makes the alert once per
-    #: period per threshold instead of once per request (§5.6).
-    usage_alerts_sent: list[float] = field(default_factory=list)
+    #: period per threshold instead of once per request (§5.6). Persisted for
+    #: the same reason: without it every restart re-sends both emails to
+    #: everyone who is over the line.
+    usage_alerts_sent: list[int] = field(default_factory=list)
     created_at: datetime = field(
         default_factory=lambda: datetime.now(timezone.utc)
     )
@@ -430,6 +434,7 @@ class PersistentKeyStore(KeyStore):
                 user_id=row.get("user_id"),
                 period_start=_parse_ts(row.get("period_start")),
                 period_end=_parse_ts(row.get("period_end")),
+                usage_alerts_sent=[int(p) for p in (row.get("usage_alerts_sent") or [])],
                 created_at=_parse_ts(row.get("created_at")) or datetime.now(timezone.utc),
             )
             self._by_lookup[row["key_lookup"]] = record
@@ -540,6 +545,11 @@ class PersistentKeyStore(KeyStore):
                 # the customer used nothing in a period that already ended.
                 "period_start": _iso(record.period_start),
                 "period_end": _iso(record.period_end),
+                # Carried on the flush, not written the instant an email goes
+                # out: a lost flush re-sends one notification, which is a far
+                # smaller harm than the extra database round trip it would take
+                # to make that impossible.
+                "usage_alerts_sent": record.usage_alerts_sent,
             }
             if record.last_used_at is not None:
                 patch["last_used_at"] = record.last_used_at.isoformat()
@@ -592,6 +602,7 @@ def _row_for(record: ApiKeyRecord, key_lookup: str) -> dict[str, Any]:
         "rate_limit_rpm": record.rate_limit_rpm,
         "period_start": _iso(record.period_start),
         "period_end": _iso(record.period_end),
+        "usage_alerts_sent": record.usage_alerts_sent,
         "created_at": record.created_at.isoformat(),
     }
 

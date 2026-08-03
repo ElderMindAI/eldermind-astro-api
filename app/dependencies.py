@@ -104,6 +104,15 @@ def record_call(
     """
     store = get_store()
     store.charge(record, credits)
+
+    # Checked here rather than by a second system watching from outside: this is
+    # already the one place credits move, and a monitor that polls would either
+    # miss the crossing or duplicate this arithmetic (§5.6). Never raises, and
+    # the send itself is detached from the request.
+    from app.notifications import notify_usage_if_crossed
+
+    notify_usage_if_crossed(record)
+
     store.record_usage(
         UsageEvent(
             api_key_id=record.key_id,

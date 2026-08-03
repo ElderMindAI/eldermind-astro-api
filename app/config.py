@@ -72,6 +72,15 @@ class Settings(BaseSettings):
     #: Systems that move with the reference date — expire at midnight UTC.
     cache_ttl_dated_seconds: int = 60 * 60 * 24
 
+    #: Resend, for the 80% and 100% usage emails (§5.6). Both empty means the
+    #: thresholds are still tracked — so nobody gets a burst of backdated mail
+    #: when they are filled in — but nothing is sent.
+    resend_api_key: str = ""
+    resend_from_email: str = ""
+    #: Where those emails send the customer. Their dashboard, not the pricing
+    #: page: someone who has just run out needs to see their own numbers first.
+    dashboard_url: str = "https://eldermind.io/pl/dashboard"
+
     #: LemonSqueezy variant -> plan mapping (§5.6), as
     #: `plan:cycle=variant_id, ...` — for example
     #: `all_access:monthly=123456,all_access:yearly=123457`.
