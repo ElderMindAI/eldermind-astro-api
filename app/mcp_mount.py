@@ -19,7 +19,7 @@ from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, NamedTuple
 
 from app.auth import ApiKeyRecord
-from app.dependencies import resolve_bearer
+from app.dependencies import new_request_id, resolve_bearer
 from app.errors import ApiError
 from app.mcp_server import build_mcp_server
 
@@ -27,6 +27,23 @@ from app.mcp_server import build_mcp_server
 _current_key: ContextVar[ApiKeyRecord | None] = ContextVar(
     "eldermind_mcp_api_key", default=None
 )
+
+#: Same idea for the request id. A tool call recorded without one cannot be
+#: found again from a customer's support ticket, which is the whole point of the
+#: events page in the operator console (§6.5).
+_current_request_id: ContextVar[str | None] = ContextVar(
+    "eldermind_mcp_request_id", default=None
+)
+
+
+def current_request_id() -> str:
+    """The id of the HTTP request this tool call arrived on.
+
+    Falls back to a fresh id rather than a placeholder: stdio has no HTTP
+    request at all, and an event tagged `req_unknown` would collide with every
+    other event tagged the same way in the console's search.
+    """
+    return _current_request_id.get() or new_request_id()
 
 
 def current_api_key() -> ApiKeyRecord:
@@ -72,7 +89,7 @@ def make_authenticated_mcp_app() -> MountedMcp:
     from app.config import get_settings
 
     settings = get_settings()
-    server = build_mcp_server(current_api_key)
+    server = build_mcp_server(current_api_key, current_request_id)
     inner = server.streamable_http_app(
         streamable_http_path="/",
         # DNS-rebinding protection. The public hostname has to be declared or
@@ -93,9 +110,14 @@ def make_authenticated_mcp_app() -> MountedMcp:
         token = _extract_bearer(scope.get("headers", []))
         record = resolve_bearer(token) if token else None
         reset_token = _current_key.set(record)
+        # One id per HTTP request, so several tool calls carried on the same
+        # streamable-HTTP request share it — the same relationship a REST client
+        # gets between its request and the `X-Request-Id` it is handed back.
+        reset_request = _current_request_id.set(new_request_id())
         try:
             await inner(scope, receive, send)
         finally:
+            _current_request_id.reset(reset_request)
             _current_key.reset(reset_token)
 
     return MountedMcp(app=app, server=server)

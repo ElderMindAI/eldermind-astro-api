@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -21,6 +20,7 @@ from eldermind_core import ENGINE_VERSION
 from app.auth import PersistentKeyStore, get_store
 from app.cache import get_cache
 from app.config import get_settings
+from app.dependencies import new_request_id
 from app.errors import register_error_handlers
 from app.oauth_routes import register_oauth
 from app.routers import admin, oauth_consent, systems, tools
@@ -130,7 +130,7 @@ def create_app() -> FastAPI:
         in the error envelope and in our logs, and nowhere else. Generated here
         so it exists before any handler can fail.
         """
-        request.state.request_id = f"req_{uuid.uuid4().hex[:22]}"
+        request.state.request_id = new_request_id()
         started = time.perf_counter()
         try:
             response = await call_next(request)

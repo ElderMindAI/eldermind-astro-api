@@ -29,6 +29,7 @@ from __future__ import annotations
 import functools
 import inspect
 import json
+import time
 import typing
 from typing import Any, Literal
 
@@ -39,8 +40,9 @@ from eldermind_core.core.errors import EldermindCoreError
 from eldermind_core.knowledge import AVAILABLE, load as load_knowledge
 from eldermind_core.profile import ALL_SYSTEMS, credits_for
 
-from app.auth import ApiKeyRecord, assert_entitled, assert_has_credits, get_store
+from app.auth import ApiKeyRecord, assert_entitled, assert_has_credits
 from app.concurrency import run_calculation
+from app.dependencies import new_request_id, record_call
 from app.errors import ApiError
 from app.schemas import Subject as SubjectModel
 from app.service import compute_single, compute as compute_bundle
@@ -112,7 +114,7 @@ def _render(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=1, default=str)
 
 
-def build_mcp_server(api_key_resolver) -> MCPServer:
+def build_mcp_server(api_key_resolver, request_id_resolver=new_request_id) -> MCPServer:
     """Construct the MCP server.
 
     Args:
@@ -120,6 +122,10 @@ def build_mcp_server(api_key_resolver) -> MCPServer:
             request. Injected rather than imported so the HTTP transport can
             read the bearer token while the stdio transport uses a fixed key —
             the tools themselves never learn which transport they are on.
+        request_id_resolver: Callable returning the id to stamp on usage events.
+            Injected for the same reason: over HTTP it is the id of the request
+            the tool call arrived on, over stdio there is no request and a fresh
+            id is minted per call.
     """
     server = MCPServer(
         name="eldermind-astro",
@@ -163,10 +169,50 @@ def build_mcp_server(api_key_resolver) -> MCPServer:
         assert_has_credits(record, credits)
         return record, credits
 
-    async def _run_system(system: str, subject: SubjectModel, detail: str) -> str:
+    def _meter(
+        record: ApiKeyRecord,
+        tool_name: str,
+        credits: int,
+        started: float,
+        system: str | None = None,
+        cached: bool = False,
+    ) -> None:
+        """Charge and record one tool call.
+
+        Every tool goes through here, including the free ones. Until phase 8 the
+        MCP tools charged credits but wrote no usage event, so "share of traffic
+        over MCP" — the number §6.5 calls the one that decides where to invest —
+        read zero however busy the connector was.
+
+        `endpoint` keeps the tool name rather than a route: the console shows one
+        table with `/v1/...` rows beside `mcp:...` rows, and the channel column
+        says which is which.
+        """
+        record_call(
+            record,
+            endpoint=f"mcp:{tool_name}",
+            system=system,
+            credits=credits,
+            cached=cached,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            request_id=request_id_resolver(),
+            channel="mcp",
+        )
+
+    async def _run_system(
+        system: str, subject: SubjectModel, detail: str, tool_name: str
+    ) -> str:
+        started = time.perf_counter()
         record, credits = await _guard([system])
         payload = await compute_single(subject, system, detail)
-        get_store().charge(record, credits)
+        _meter(
+            record,
+            tool_name,
+            credits,
+            started,
+            system=system,
+            cached=bool(payload.get("meta", {}).get("cached")),
+        )
         payload["meta"]["credits_charged"] = credits
         payload["meta"]["credits_remaining"] = record.credits_remaining
         return _render(payload)
@@ -184,16 +230,23 @@ def build_mcp_server(api_key_resolver) -> MCPServer:
         ),
     )
     async def resolve_birth_data(place: str) -> str:
-        from datetime import date, time
+        from datetime import date, time as _time
 
         from eldermind_core.services.geocoder import resolve_location_and_time
 
+        started = time.perf_counter()
+        # Free, but not anonymous. Before phase 8 this tool never resolved a key
+        # at all, which made the endpoint an open geocoding proxy for anyone who
+        # knew the URL — and left the first call of nearly every MCP session out
+        # of the traffic figures.
+        record, _ = await _guard([])
         resolved = await run_calculation(
             resolve_location_and_time,
             birth_place=place,
             local_date=date(2000, 1, 1),
-            local_time=time(12, 0),
+            local_time=_time(12, 0),
         )
+        _meter(record, "resolve_birth_data", 0, started)
         return _render(
             {
                 "query": place,
@@ -221,6 +274,7 @@ def build_mcp_server(api_key_resolver) -> MCPServer:
     ) -> str:
         from app.routers.tools import _parse_instant, _positions
 
+        started = time.perf_counter()
         record, _ = await _guard([])
         assert_has_credits(record, 1)
         result = await run_calculation(
@@ -232,7 +286,7 @@ def build_mcp_server(api_key_resolver) -> MCPServer:
             longitude,
             "placidus",
         )
-        get_store().charge(record, 1)
+        _meter(record, "get_planetary_positions", 1, started)
         return _render(result)
 
     def _register_system_tool(
@@ -254,7 +308,7 @@ def build_mcp_server(api_key_resolver) -> MCPServer:
                 birth_date, birth_time, latitude, longitude, timezone,
                 birth_place, gender, full_name, reference_date,
             )
-            return await _run_system(system, subject, detail)
+            return await _run_system(system, subject, detail, tool_name)
 
         chart_tool.__name__ = tool_name
         tool(name=tool_name, title=title, description=description)(chart_tool)
@@ -337,10 +391,19 @@ def build_mcp_server(api_key_resolver) -> MCPServer:
             birth_date, birth_time, latitude, longitude, timezone,
             birth_place, gender, full_name, reference_date,
         )
+        started = time.perf_counter()
         requested = list(systems) if systems else list(ALL_SYSTEMS)
         record, credits = await _guard(requested)
         payload = await compute_bundle(subject, requested, detail)
-        get_store().charge(record, credits)
+        _meter(
+            record,
+            "get_complete_profile",
+            credits,
+            started,
+            # No single system owns a bundle row; the same rule REST follows.
+            system=requested[0] if len(requested) == 1 else None,
+            cached=bool(payload.get("meta", {}).get("cached")),
+        )
         payload["meta"]["credits_charged"] = credits
         payload["meta"]["credits_remaining"] = record.credits_remaining
         return _render(payload)
@@ -366,6 +429,7 @@ def build_mcp_server(api_key_resolver) -> MCPServer:
             compute_animal_design_from_birth,
         )
 
+        started = time.perf_counter()
         record, _ = await _guard([])
         assert_has_credits(record, 2)
         result = await run_calculation(
@@ -374,7 +438,7 @@ def build_mcp_server(api_key_resolver) -> MCPServer:
             birth_time=_time.fromisoformat(birth_time),
             timezone_name=timezone,
         )
-        get_store().charge(record, 2)
+        _meter(record, "get_animal_design", 2, started, system="animal_design")
         return _render({"species": species, "animal_design": result})
 
     @tool(
@@ -388,6 +452,7 @@ def build_mcp_server(api_key_resolver) -> MCPServer:
         ),
     )
     async def lookup_knowledge(knowledge_set: str, key: str) -> str:
+        started = time.perf_counter()
         record, _ = await _guard([])
         assert_has_credits(record, 1)
 
@@ -403,7 +468,7 @@ def build_mcp_server(api_key_resolver) -> MCPServer:
                 "UNKNOWN_KNOWLEDGE_KEY",
                 f"No entry {key!r} in {knowledge_set!r}. Keys look like: {sample}.",
             )
-        get_store().charge(record, 1)
+        _meter(record, "lookup_knowledge", 1, started, system=knowledge_set)
         return _render({"set": knowledge_set, "key": key, "entry": entries[key]})
 
     @tool(
@@ -416,6 +481,11 @@ def build_mcp_server(api_key_resolver) -> MCPServer:
         ),
     )
     async def get_usage() -> str:
+        # Not metered, and neither is `/v1/meta/usage` on the REST side. This
+        # answers a question about the account rather than doing work on its
+        # behalf; recording it would make every check of the recent-calls list
+        # add a row to the recent-calls list. The rule is the same on both
+        # channels, so the MCP share stays a comparison of like with like.
         record: ApiKeyRecord = api_key_resolver()
         return _render(
             {

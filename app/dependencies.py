@@ -11,6 +11,7 @@ only on success — a 422 for a bad timezone must not cost anyone anything.
 
 from __future__ import annotations
 
+import uuid
 from typing import Annotated
 
 from fastapi import Depends, Request
@@ -68,6 +69,56 @@ async def require_api_key(request: Request) -> ApiKeyRecord:
 ApiKey = Annotated[ApiKeyRecord, Depends(require_api_key)]
 
 
+def new_request_id() -> str:
+    """Mint the id a client quotes back to us when reporting a problem.
+
+    Defined here rather than in the HTTP middleware because MCP tools need the
+    same format: the operator console lets you paste a `request_id` and see the
+    call, and that has to work whichever channel the call arrived over.
+    """
+    return f"req_{uuid.uuid4().hex[:22]}"
+
+
+def record_call(
+    record: ApiKeyRecord,
+    endpoint: str,
+    system: str | None,
+    credits: int,
+    cached: bool,
+    duration_ms: int,
+    request_id: str,
+    channel: str = "rest",
+) -> None:
+    """Charge the key and record the usage event. The only place either happens.
+
+    Called after a successful calculation, never before: a failed request costs
+    the client nothing. Cached responses are still charged — the client received
+    the answer they asked for — but flagged, so the dashboard can show a hit rate.
+
+    **Free calls are recorded too, with `credits=0`.** The share of traffic
+    arriving over MCP is what decides whether to invest in MCP directories or in
+    SEO (§6.5), and `resolve_birth_data` is the first call of nearly every MCP
+    session. Counting only the billable ones would understate exactly the number
+    the decision rests on. The console filters on `credits > 0` when the question
+    is about money rather than about traffic.
+    """
+    store = get_store()
+    store.charge(record, credits)
+    store.record_usage(
+        UsageEvent(
+            api_key_id=record.key_id,
+            endpoint=endpoint,
+            system=system,
+            credits=credits,
+            cached=cached,
+            duration_ms=duration_ms,
+            status_code=200,
+            request_id=request_id,
+            channel=channel,
+        )
+    )
+
+
 def meter(
     request: Request,
     record: ApiKeyRecord,
@@ -77,23 +128,14 @@ def meter(
     payload: dict,
     duration_ms: int,
 ) -> None:
-    """Charge the key and record the usage event.
-
-    Called after a successful calculation, never before: a failed request costs
-    the client nothing. Cached responses are still charged — the client received
-    the answer they asked for — but flagged, so the dashboard can show a hit rate.
-    """
-    store = get_store()
-    store.charge(record, credits)
-    store.record_usage(
-        UsageEvent(
-            api_key_id=record.key_id,
-            endpoint=endpoint,
-            system=systems[0] if len(systems) == 1 else None,
-            credits=credits,
-            cached=bool(payload.get("meta", {}).get("cached")),
-            duration_ms=duration_ms,
-            status_code=200,
-            request_id=getattr(request.state, "request_id", "req_unknown"),
-        )
+    """`record_call` for a REST request, reading what it can off the request."""
+    record_call(
+        record,
+        endpoint=endpoint,
+        system=systems[0] if len(systems) == 1 else None,
+        credits=credits,
+        cached=bool(payload.get("meta", {}).get("cached")),
+        duration_ms=duration_ms,
+        request_id=getattr(request.state, "request_id", "req_unknown"),
+        channel="rest",
     )

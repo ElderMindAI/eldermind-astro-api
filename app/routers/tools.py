@@ -8,10 +8,11 @@ MCP server (§9.3), with none of the GDPR weight the chart endpoints carry.
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Path
+from fastapi import APIRouter, Path, Request
 
 from eldermind_core import ENGINE_VERSION
 from eldermind_core.core.config import PLANET_IDS
@@ -26,9 +27,9 @@ from eldermind_core.services.ephemeris import (
 )
 from eldermind_core.services.geocoder import resolve_location_and_time
 
-from app.auth import assert_has_credits, get_store
+from app.auth import ApiKeyRecord, assert_has_credits, get_store
 from app.concurrency import run_calculation
-from app.dependencies import ApiKey
+from app.dependencies import ApiKey, record_call
 from app.errors import ApiError
 from app.schemas import (
     EphemerisRequest,
@@ -38,6 +39,32 @@ from app.schemas import (
 )
 
 router = APIRouter(prefix="/v1", tags=["tools"])
+
+
+def _meter(
+    request: Request,
+    record: ApiKeyRecord,
+    endpoint: str,
+    credits: int,
+    started: float,
+    system: str | None = None,
+) -> None:
+    """Charge and record one call on these routes.
+
+    Until phase 8 nothing in this module recorded anything: `/v1/ephemeris/positions`
+    charged a credit and wrote no event, so the credits shown in the console
+    disagreed with the credits actually taken. Nothing here goes through the
+    response cache, hence `cached=False` rather than a lookup.
+    """
+    record_call(
+        record,
+        endpoint=endpoint,
+        system=system,
+        credits=credits,
+        cached=False,
+        duration_ms=int((time.perf_counter() - started) * 1000),
+        request_id=getattr(request.state, "request_id", "req_unknown"),
+    )
 
 _SYSTEM_DESCRIPTIONS = {
     "western": "Tropical natal chart with Placidus houses and Ptolemaic aspects.",
@@ -127,8 +154,9 @@ def _positions(
     },
 )
 async def ephemeris_positions(
-    body: EphemerisRequest, api_key: ApiKey
+    request: Request, body: EphemerisRequest, api_key: ApiKey
 ) -> dict[str, Any]:
+    started = time.perf_counter()
     instant = _parse_instant(body.datetime_utc)
     if body.bodies:
         known = {name.lower() for name in PLANET_IDS}
@@ -151,7 +179,7 @@ async def ephemeris_positions(
         body.longitude,
         body.house_system,
     )
-    get_store().charge(api_key, 1)
+    _meter(request, api_key, "/v1/ephemeris/positions", 1, started)
     return result
 
 
@@ -165,17 +193,23 @@ async def ephemeris_positions(
     ),
     responses={422: {"model": ErrorResponse, "description": "Place could not be resolved"}},
 )
-async def geocode(body: GeocodeRequest, api_key: ApiKey) -> dict[str, Any]:
-    from datetime import date, time
+async def geocode(
+    request: Request, body: GeocodeRequest, api_key: ApiKey
+) -> dict[str, Any]:
+    from datetime import date, time as _time
 
+    started = time.perf_counter()
     # Free: it costs us a network call, not CPU, and charging for it would
     # discourage the one step that makes every downstream MCP flow work.
     resolved = await run_calculation(
         resolve_location_and_time,
         birth_place=body.place,
         local_date=date(2000, 1, 1),
-        local_time=time(12, 0),
+        local_time=_time(12, 0),
     )
+    # Recorded at zero credits: free is not the same as invisible, and this call
+    # opens most sessions. The console filters billable from free.
+    _meter(request, api_key, "/v1/utils/geocode", 0, started)
     return {
         "query": body.place,
         "latitude": resolved.latitude,
@@ -195,16 +229,24 @@ async def geocode(body: GeocodeRequest, api_key: ApiKey) -> dict[str, Any]:
     responses={404: {"model": ErrorResponse}},
 )
 async def knowledge(
+    request: Request,
     api_key: ApiKey,
     system: str = Path(description=f"One of: {', '.join(sorted(AVAILABLE))}"),
 ) -> dict[str, Any]:
+    started = time.perf_counter()
     if system not in AVAILABLE:
         raise ApiError(
             "UNKNOWN_KNOWLEDGE_KEY",
             f"Unknown knowledge set {system!r}. Available: {', '.join(sorted(AVAILABLE))}.",
             field="system",
         )
-    return {"system": system, "entries": load_knowledge(system)}
+    # Charged from phase 8. The summary above, §3.2 and the MCP tool
+    # `lookup_knowledge` all said one credit while this route took none — the
+    # same material cost different amounts depending on which door you came in.
+    assert_has_credits(api_key, 1)
+    entries = load_knowledge(system)
+    _meter(request, api_key, f"/v1/knowledge/{system}", 1, started, system=system)
+    return {"system": system, "entries": entries}
 
 
 @router.get(
@@ -212,7 +254,10 @@ async def knowledge(
     summary="One knowledge entry · 1 credit",
     responses={404: {"model": ErrorResponse}},
 )
-async def knowledge_entry(system: str, key: str, api_key: ApiKey) -> dict[str, Any]:
+async def knowledge_entry(
+    request: Request, system: str, key: str, api_key: ApiKey
+) -> dict[str, Any]:
+    started = time.perf_counter()
     if system not in AVAILABLE:
         raise ApiError(
             "UNKNOWN_KNOWLEDGE_KEY",
@@ -226,6 +271,10 @@ async def knowledge_entry(system: str, key: str, api_key: ApiKey) -> dict[str, A
             f"No entry {key!r} in {system!r}.",
             field="key",
         )
+    # After the lookups, so an unknown key costs nothing — same rule as a
+    # rejected chart request.
+    assert_has_credits(api_key, 1)
+    _meter(request, api_key, f"/v1/knowledge/{system}", 1, started, system=system)
     return {"system": system, "key": key, "entry": entries[key]}
 
 
