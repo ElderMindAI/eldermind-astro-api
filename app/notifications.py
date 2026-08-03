@@ -137,7 +137,16 @@ async def _send_usage_alert(record: ApiKeyRecord, threshold: int) -> None:
                     "text": text,
                 },
             )
-            response.raise_for_status()
+            if response.status_code >= 400:
+                # Resend puts the actual reason in the body — "API key is
+                # invalid", "domain not verified", "from address not allowed".
+                # `raise_for_status()` alone would log "400 Bad Request" and
+                # leave whoever reads that log with nothing to act on, which is
+                # exactly how a broken notification stays broken for a month.
+                raise RuntimeError(
+                    f"Resend odrzucil wiadomosc ({response.status_code}): "
+                    f"{response.text[:500]}"
+                )
 
         logger.info(
             "Wyslano powiadomienie o %s%% zuzycia dla klucza %s", threshold, record.key_id
@@ -211,22 +220,22 @@ def _compose(record: ApiKeyRecord, threshold: int) -> tuple[str, str, str]:
     limit = f"{record.credits_limit:,}".replace(",", " ")
 
     if threshold >= 100:
-        subject = "Wyczerpales kredyty Eldermind API"
+        subject = "Wyczerpałeś kredyty Eldermind API"
         lead = (
-            f"Klucz <strong>{record.key_prefix}…</strong> zuzyl caly limit "
-            f"{limit} kredytow na ten okres. Kolejne wywolania beda odrzucane "
-            f"z bledem <code>INSUFFICIENT_CREDITS</code>, dopoki limit sie nie "
+            f"Klucz <strong>{record.key_prefix}…</strong> zużył cały limit "
+            f"{limit} kredytów na ten okres. Kolejne wywołania będą odrzucane "
+            f"z błędem <code>INSUFFICIENT_CREDITS</code>, dopóki limit się nie "
             f"odnowi — czyli do {renews}."
         )
-        action = "Podnies plan, zeby wrocic do pracy od razu"
+        action = "Podnieś plan, żeby wrócić do pracy od razu"
     else:
-        subject = f"Zuzyles {threshold}% kredytow Eldermind API"
+        subject = f"Zużyłeś {threshold}% kredytów Eldermind API"
         lead = (
-            f"Klucz <strong>{record.key_prefix}…</strong> zuzyl {used} z {limit} "
-            f"kredytow. Przy obecnym tempie limit skonczy sie przed {renews}, "
-            f"a wtedy wywolania zaczna wracac z bledem."
+            f"Klucz <strong>{record.key_prefix}…</strong> zużył {used} z {limit} "
+            f"kredytów. Przy obecnym tempie limit skończy się przed {renews}, "
+            f"a wtedy wywołania zaczną wracać z błędem."
         )
-        action = "Zobacz zuzycie i plany"
+        action = "Zobacz zużycie i plany"
 
     html = (
         f'<div style="font-family:system-ui,-apple-system,sans-serif;'
@@ -238,14 +247,14 @@ def _compose(record: ApiKeyRecord, threshold: int) -> tuple[str, str, str]:
         f'padding:12px 20px;border-radius:8px;text-decoration:none">{action}</a>'
         f"</p>"
         f'<p style="font-size:13px;color:#6b625a">Eldermind Astro API · '
-        f"ten mail wysylamy raz na okres rozliczeniowy dla kazdego progu.</p>"
+        f"ten mail wysyłamy raz na okres rozliczeniowy dla każdego progu.</p>"
         f"</div>"
     )
 
     text = (
         f"{subject}\n\n"
-        f"Klucz {record.key_prefix}… zuzyl {used} z {limit} kredytow "
-        f"na okres konczacy sie {renews}.\n\n"
+        f"Klucz {record.key_prefix}… zużył {used} z {limit} kredytów "
+        f"na okres kończący się {renews}.\n\n"
         f"{action}: {dashboard}\n"
     )
 
