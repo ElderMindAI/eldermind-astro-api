@@ -22,6 +22,7 @@ from app.cache import get_cache
 from app.config import get_settings
 from app.dependencies import new_request_id
 from app.errors import register_error_handlers
+from app.oauth import get_provider
 from app.oauth_routes import register_oauth
 from app.routers import admin, oauth_consent, systems, tools
 from app.schemas import HealthResponse
@@ -81,6 +82,12 @@ async def lifespan(app: FastAPI):
         flusher = asyncio.create_task(
             _flush_writes_forever(store, settings.write_flush_interval_seconds)
         )
+
+        # Registrations made through Dynamic Client Registration. A connector
+        # registers once and expects to keep working; without this it stops at
+        # the next restart and the user sees only that the plugin broke.
+        registrations = await get_provider().load()
+        logger.info("Wczytano %d rejestracji OAuth z bazy", registrations)
 
     # A mounted sub-application's lifespan never runs — Starlette only runs the
     # outermost one. The MCP session manager starts its task group there, so it

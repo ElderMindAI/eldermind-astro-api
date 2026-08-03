@@ -267,6 +267,142 @@ def _event(key_id: str, channel: str = "rest") -> UsageEvent:
     )
 
 
+# --- OAuth client registrations --------------------------------------------
+#
+# Same failure as the keys, one layer up: a connector registers itself once
+# through DCR and expects to keep working. Before this, the registration lived
+# only in the process, so the next `pm2 restart` broke Claude.ai's connector with
+# no signal the user could act on — the plugin just stopped.
+
+
+@pytest.fixture
+def oauth_storage(monkeypatch) -> FakeStorage:
+    fake = FakeStorage()
+    monkeypatch.setattr("app.oauth.get_storage", lambda: fake)
+    return fake
+
+
+def _client_info(client_id: str = "client-1"):
+    from mcp.shared.auth import OAuthClientInformationFull
+
+    return OAuthClientInformationFull.model_validate(
+        {
+            "client_id": client_id,
+            "client_name": "Claude",
+            "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+            "scope": "astro:read",
+        }
+    )
+
+
+async def test_registration_is_written_before_it_is_usable(
+    oauth_storage: FakeStorage,
+) -> None:
+    from app.oauth import EldermindOAuthProvider
+
+    provider = EldermindOAuthProvider()
+    await provider.register_client(_client_info())
+
+    table, rows = oauth_storage.inserted[0]
+    assert table == "oauth_clients"
+    assert rows[0]["client_id"] == "client-1"
+    assert rows[0]["redirect_uris"] == ["https://claude.ai/api/mcp/auth_callback"]
+
+
+async def test_failed_write_does_not_leave_a_phantom_registration(
+    oauth_storage: FakeStorage,
+) -> None:
+    """It would work until the next deploy, then fail without explanation."""
+    from app.oauth import EldermindOAuthProvider
+
+    oauth_storage.fail_inserts = True
+    provider = EldermindOAuthProvider()
+
+    with pytest.raises(RuntimeError):
+        await provider.register_client(_client_info())
+
+    assert provider.clients == {}
+
+
+async def test_registration_survives_a_restart(oauth_storage: FakeStorage) -> None:
+    from app.oauth import EldermindOAuthProvider
+
+    provider = EldermindOAuthProvider()
+    await provider.register_client(_client_info())
+
+    oauth_storage.rows = oauth_storage.inserted[0][1]
+    restarted = EldermindOAuthProvider()
+    assert await restarted.load() == 1
+
+    recovered = await restarted.get_client("client-1")
+    assert recovered is not None
+    assert recovered.client_name == "Claude"
+
+
+async def test_blocking_hides_the_client_and_kills_its_tokens(
+    oauth_storage: FakeStorage,
+) -> None:
+    """The button only means something if it takes effect immediately."""
+    from mcp.server.auth.provider import AccessToken
+
+    from app.oauth import EldermindOAuthProvider
+
+    provider = EldermindOAuthProvider()
+    await provider.register_client(_client_info())
+    provider.access_tokens["tok"] = AccessToken(
+        token="tok", client_id="client-1", scopes=["astro:read"], expires_at=None
+    )
+    provider.subjects["tok"] = "key-1"
+
+    assert await provider.block_client("client-1") is True
+
+    assert await provider.get_client("client-1") is None
+    assert provider.resolve("tok") is None
+    table, filters, patch = oauth_storage.updated[-1]
+    assert (table, filters) == ("oauth_clients", {"client_id": "eq.client-1"})
+    assert patch["blocked_at"] is not None
+
+
+async def test_a_block_survives_a_restart(oauth_storage: FakeStorage) -> None:
+    """Otherwise a misbehaving connector comes back at the next deploy."""
+    from app.oauth import EldermindOAuthProvider
+
+    provider = EldermindOAuthProvider()
+    await provider.register_client(_client_info())
+    await provider.block_client("client-1")
+
+    row = dict(oauth_storage.inserted[0][1][0])
+    row["blocked_at"] = "2026-08-03T10:00:00+00:00"
+    oauth_storage.rows = [row]
+
+    restarted = EldermindOAuthProvider()
+    await restarted.load()
+    assert await restarted.get_client("client-1") is None
+
+
+async def test_console_listing_counts_tokens_without_naming_people(
+    oauth_storage: FakeStorage,
+) -> None:
+    from mcp.server.auth.provider import AccessToken
+
+    from app.oauth import EldermindOAuthProvider
+
+    secret = "mcp_at_UNIQUE_SECRET_VALUE"
+    provider = EldermindOAuthProvider()
+    await provider.register_client(_client_info())
+    provider.access_tokens[secret] = AccessToken(
+        token=secret, client_id="client-1", scopes=["astro:read"], expires_at=None
+    )
+    provider.subjects[secret] = "key-1"
+
+    row = provider.describe_clients()[0]
+    assert row["client_name"] == "Claude"
+    assert row["active_tokens"] == 1
+    assert row["key_ids"] == ["key-1"]
+    # The token itself is a credential; it has no business in a list view.
+    assert secret not in repr(row)
+
+
 # --- In-memory hygiene -----------------------------------------------------
 
 

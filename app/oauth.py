@@ -27,15 +27,22 @@ intersected with the token's scopes. Consenting to `system:bazi` cannot grant
 Vedic access the plan does not include, and a plan that includes everything still
 cannot exceed what the user consented to.
 
-Storage is in-memory, like `app.auth.KeyStore`, and is replaced by Supabase in
-phase 8 without touching the flow.
+**Registrations are durable, tokens are not.** A connector registers itself once
+and is expected to keep working for months, so losing the registration at the
+next `pm2 restart` breaks it with no signal the user can act on — the plugin
+simply stops. Tokens are the opposite: an access token lives an hour and a
+refresh token can be re-obtained, so keeping them in memory costs a re-login at
+worst. That asymmetry is why `oauth_clients` is a table and the token dicts are
+not.
 """
 
 from __future__ import annotations
 
+import logging
 import secrets
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlencode
 
@@ -51,6 +58,9 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from eldermind_core.profile import ALL_SYSTEMS
 
 from app.auth import ALL_ENTITLEMENTS, ApiKeyRecord, get_store
+from app.storage import get_storage
+
+logger = logging.getLogger(__name__)
 
 #: Read any system the plan allows. The default, and what a connector gets if it
 #: does not ask for anything narrower.
@@ -118,14 +128,151 @@ class EldermindOAuthProvider:
         #: token/code -> api key id. Keeps the OAuth layer from having to know
         #: anything about how keys are stored.
         self.subjects: dict[str, str] = {}
+        #: client_id -> when the operator blocked it. Present means blocked.
+        self.blocked: dict[str, datetime] = {}
+        #: client_id -> first registration, for the console's list.
+        self.registered_at: dict[str, datetime] = {}
 
     # --- Client registration (RFC 7591) ---------------------------------
 
+    async def load(self) -> int:
+        """Read registrations back into memory. Called once, at startup."""
+        storage = get_storage()
+        if storage is None:
+            return 0
+        rows = await storage.select("oauth_clients", {"select": "*"})
+        for row in rows:
+            try:
+                client = OAuthClientInformationFull.model_validate(row["client_data"])
+            except Exception as exc:  # pragma: no cover - malformed row
+                # One unreadable registration must not stop the service from
+                # starting; the others are still perfectly usable.
+                logger.warning(
+                    "Pomijam nieczytelna rejestracje OAuth %s: %s",
+                    row.get("client_id"),
+                    exc,
+                )
+                continue
+            self.clients[client.client_id] = client
+            if row.get("blocked_at"):
+                self.blocked[client.client_id] = _parse_ts(row["blocked_at"])
+            if row.get("created_at"):
+                self.registered_at[client.client_id] = _parse_ts(row["created_at"])
+        return len(rows)
+
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        # A blocked client is treated as one that was never registered. The SDK
+        # then refuses the authorization and the token exchange alike, which is
+        # what "block" has to mean if the button is to be worth pressing.
+        if client_id in self.blocked:
+            return None
         return self.clients.get(client_id)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        """Register and write it through before the connector is told it worked.
+
+        Deliberately not a deferred write, for the same reason minting a key is
+        not: a registration that exists only in memory works perfectly until the
+        next restart and then fails in a way the user cannot diagnose.
+        """
         self.clients[client_info.client_id] = client_info
+        self.registered_at[client_info.client_id] = datetime.now(timezone.utc)
+
+        storage = get_storage()
+        if storage is None:
+            return
+        try:
+            await storage.insert(
+                "oauth_clients",
+                [
+                    {
+                        "client_id": client_info.client_id,
+                        "client_name": client_info.client_name,
+                        "client_data": client_info.model_dump(mode="json"),
+                        "redirect_uris": [
+                            str(uri) for uri in (client_info.redirect_uris or [])
+                        ],
+                        "scopes": (client_info.scope or "").split(),
+                    }
+                ],
+                upsert=True,
+            )
+        except Exception:
+            # Do not leave a client working in memory that no database knows
+            # about — it would survive exactly until the next deploy.
+            self.clients.pop(client_info.client_id, None)
+            self.registered_at.pop(client_info.client_id, None)
+            raise
+
+    async def block_client(self, client_id: str) -> bool:
+        """Block a client and invalidate every token it holds, now.
+
+        This is the button for an application behaving badly, so it takes effect
+        immediately rather than waiting for tokens to expire on their own. The
+        write happens before success is reported: a security action reported from
+        a buffer would be a lie with consequences.
+        """
+        if client_id not in self.clients or client_id in self.blocked:
+            return False
+
+        blocked_at = datetime.now(timezone.utc)
+        self.blocked[client_id] = blocked_at
+
+        for token, access in list(self.access_tokens.items()):
+            if access.client_id == client_id:
+                self.access_tokens.pop(token, None)
+                self.subjects.pop(token, None)
+        for token, refresh in list(self.refresh_tokens.items()):
+            if refresh.client_id == client_id:
+                self.refresh_tokens.pop(token, None)
+                self.subjects.pop(token, None)
+
+        storage = get_storage()
+        if storage is not None:
+            await storage.update(
+                "oauth_clients",
+                {"client_id": f"eq.{client_id}"},
+                {"blocked_at": blocked_at.isoformat()},
+            )
+        return True
+
+    def describe_clients(self) -> list[dict[str, Any]]:
+        """Every registration, as the operator console shows it (§6.5 pkt 3)."""
+        now = time.time()
+        return [
+            {
+                "client_id": client_id,
+                "client_name": client.client_name,
+                "redirect_uris": [str(uri) for uri in (client.redirect_uris or [])],
+                "scopes": (client.scope or "").split(),
+                "registered_at": (
+                    self.registered_at[client_id].isoformat()
+                    if client_id in self.registered_at
+                    else None
+                ),
+                "blocked_at": (
+                    self.blocked[client_id].isoformat()
+                    if client_id in self.blocked
+                    else None
+                ),
+                "active_tokens": sum(
+                    1
+                    for access in self.access_tokens.values()
+                    if access.client_id == client_id
+                    and (not access.expires_at or access.expires_at > now)
+                ),
+                # Which accounts this client currently holds tokens for. Key ids,
+                # never anything about the person behind them.
+                "key_ids": sorted(
+                    {
+                        self.subjects[token]
+                        for token, access in self.access_tokens.items()
+                        if access.client_id == client_id and token in self.subjects
+                    }
+                ),
+            }
+            for client_id, client in sorted(self.clients.items())
+        ]
 
     # --- Authorization --------------------------------------------------
 
@@ -303,6 +450,10 @@ class EldermindOAuthProvider:
             if value.expires_at < now:
                 self.codes.pop(code, None)
                 self.subjects.pop(code, None)
+
+
+def _parse_ts(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 _provider: EldermindOAuthProvider | None = None
