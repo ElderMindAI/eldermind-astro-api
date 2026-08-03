@@ -194,6 +194,14 @@ def test_usage_falls_back_to_the_process_buffer_without_a_database(
     assert body["recent"][0]["endpoint"] == "/v1/bazi/chart"
 
 
+def test_console_needs_the_admin_credential_too(admin_client: TestClient) -> None:
+    """The operator routes are not scoped to an account, so the credential is
+    the only thing standing between a customer key and everyone's traffic."""
+    for path in ("/console/stats", "/console/events", "/console/keys", "/console/health"):
+        response = admin_client.get(f"/admin{path}", headers=AUTH)
+        assert response.status_code == 401, path
+
+
 def test_usage_never_leaks_events_between_accounts(
     admin_client: TestClient,
 ) -> None:

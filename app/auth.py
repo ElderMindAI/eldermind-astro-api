@@ -170,6 +170,16 @@ class KeyStore:
             (r for r in self._by_lookup.values() if r.key_id == key_id), None
         )
 
+    def all_keys(self) -> list[ApiKeyRecord]:
+        """Every key, newest first — the operator console's list (§6.5).
+
+        A method rather than letting callers walk `_by_lookup`: reaching into
+        that dict from outside is exactly what `oauth.py` did before phase 7,
+        and it meant the store could not change its own index without breaking
+        code it had never heard of.
+        """
+        return sorted(self._by_lookup.values(), key=lambda r: r.created_at, reverse=True)
+
     def for_user(self, user_id: str) -> list[ApiKeyRecord]:
         """Every key owned by one account, newest first — the dashboard list."""
         return sorted(
@@ -355,6 +365,20 @@ class PersistentKeyStore(KeyStore):
                 {"revoked_at": record.revoked_at.isoformat()},
             )
         return True
+
+    async def persist_fields(self, key_id: str, fields: dict[str, Any]) -> None:
+        """Write named columns immediately instead of at the next flush.
+
+        For operator edits: a plan change or an emergency credit grant is rare
+        and consequential, and one lost to a restart resurfaces later as a
+        billing complaint nobody can explain. Same reasoning as minting and
+        revoking, and the opposite of credit counters, which are frequent,
+        cheap and safe to lose a few seconds of.
+        """
+        storage = get_storage()
+        if storage is None or not fields:
+            return
+        await storage.update("api_keys", {"key_id": f"eq.{key_id}"}, fields)
 
     def charge(self, record: ApiKeyRecord, credits: int) -> None:
         super().charge(record, credits)

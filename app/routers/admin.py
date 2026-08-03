@@ -1,4 +1,4 @@
-"""Administrative endpoints behind the Next.js panels (§6.3, §6.5).
+﻿"""Administrative endpoints behind the Next.js panels (§6.3, §6.5).
 
 **Why these exist at all.** The key database belongs to this service, and this
 service is what enforces the rules attached to it — argon2id hashing, plan
@@ -13,19 +13,34 @@ session and tells us which account it is acting for. This service does not
 re-authenticate the human; it enforces that whatever `user_id` arrives is the
 only account the response can touch — so a bug in the panel leaks nothing across
 accounts, it just fails.
+
+**Two panels, one credential, two prefixes.** `/admin/keys` and `/admin/usage`
+serve the *customer* dashboard and are scoped to one account, always. Everything
+under `/admin/console/*` serves the *operator* console (§6.5) and deliberately is
+not: the operator's job is to see every key and every call. Keeping them in
+separate prefixes means the ownership check can never be forgotten on a customer
+route by copying an operator one — the two read differently at the call site.
 """
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, Path, Query, Request
 
+from eldermind_core import ENGINE_VERSION
+
 from app.auth import PLANS, ApiKeyRecord, PersistentKeyStore, get_store
+from app.config import get_settings
 from app.errors import ApiError
+from app.health import THRESHOLDS, process_uptime_seconds, read_system_health
+from app.oauth import get_provider
 from app.storage import get_storage
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin", tags=["admin"], include_in_schema=False)
 
@@ -221,17 +236,34 @@ def _event_row(event: dict[str, Any]) -> dict[str, Any]:
 async def _load_events(
     key_ids: list[str], since: datetime
 ) -> list[dict[str, Any]]:
-    """Durable history, newest first, with an in-memory fallback.
+    """The customer dashboard's slice: one account, newest first."""
+    return await _query_events(since=since, key_ids=key_ids, limit=5_000)
 
-    Without a database this falls back to the process buffer so the dashboard
-    still works in local development instead of showing a blank page and looking
-    broken.
+
+async def _query_events(
+    *,
+    since: datetime | None = None,
+    limit: int = 1_000,
+    key_ids: list[str] | None = None,
+    channel: str | None = None,
+    status: int | None = None,
+    endpoint: str | None = None,
+    request_id: str | None = None,
+    billable: str | None = None,
+) -> list[dict[str, Any]]:
+    """Usage events, newest first, from the database or the process buffer.
+
+    Without a database this reads the in-memory window so the panels still show
+    real numbers in local development instead of a blank page that looks broken.
+    The filters are pushed down to PostgREST where there is one, and applied in
+    Python where there is not; the fallback exists only for the memory-only mode.
     """
     storage = get_storage()
+
     if storage is None:
-        owned = set(key_ids)
-        return [
+        rows = [
             {
+                "api_key_id": e.api_key_id,
                 "created_at": e.created_at.isoformat(),
                 "endpoint": e.endpoint,
                 "system": e.system,
@@ -243,16 +275,556 @@ async def _load_events(
                 "request_id": e.request_id,
             }
             for e in reversed(get_store().usage_events)
-            if e.api_key_id in owned
         ]
+        owned = set(key_ids) if key_ids is not None else None
+        keep = [
+            row
+            for row in rows
+            if (owned is None or row["api_key_id"] in owned)
+            and (since is None or str(row["created_at"]) >= since.isoformat())
+            and (channel is None or row["channel"] == channel)
+            and (status is None or row["status_code"] == status)
+            and (endpoint is None or endpoint.lower() in str(row["endpoint"]).lower())
+            and (request_id is None or row["request_id"] == request_id)
+            and _billable_matches(row, billable)
+        ]
+        return keep[:limit]
 
-    return await storage.select(
-        "usage_events",
-        {
-            "select": "*",
-            "api_key_id": f"in.({','.join(key_ids)})",
-            "created_at": f"gte.{since.isoformat()}",
-            "order": "created_at.desc",
-            "limit": "5000",
+    params: dict[str, str] = {
+        "select": "*",
+        "order": "created_at.desc",
+        "limit": str(limit),
+    }
+    if since is not None:
+        params["created_at"] = f"gte.{since.isoformat()}"
+    if key_ids is not None:
+        params["api_key_id"] = f"in.({','.join(key_ids)})"
+    if channel is not None:
+        params["channel"] = f"eq.{channel}"
+    if status is not None:
+        params["status_code"] = f"eq.{status}"
+    if endpoint is not None:
+        params["endpoint"] = f"ilike.*{endpoint}*"
+    if request_id is not None:
+        params["request_id"] = f"eq.{request_id}"
+    if billable == "paid":
+        params["credits"] = "gt.0"
+    elif billable == "free":
+        params["credits"] = "eq.0"
+
+    return await storage.select("usage_events", params)
+
+
+def _billable_matches(row: dict[str, Any], billable: str | None) -> bool:
+    credits = int(row.get("credits") or 0)
+    if billable == "paid":
+        return credits > 0
+    if billable == "free":
+        return credits == 0
+    return True
+
+
+# ===========================================================================
+# Operator console (§6.5). Not scoped to an account — that is the point.
+# ===========================================================================
+
+#: Windows the console offers. Days, because that is what the query filters on.
+_WINDOWS = {"24h": 1, "7d": 7, "30d": 30}
+
+#: Ceiling on rows pulled for an aggregate. §6.4 calls for hourly rollups so the
+#: panel never scans millions of rows; until there is traffic worth rolling up,
+#: this cap plus an honest `truncated` flag does the same job — the console says
+#: the numbers cover the most recent N events rather than quietly showing a
+#: total that is not one.
+_STATS_ROW_LIMIT = 20_000
+
+#: Duration buckets, in ms, chosen around the measured costs (§2.5): a bundle is
+#: ~41 ms on the VPS, a transit scan ~932 ms.
+_DURATION_BUCKETS = [10, 25, 50, 100, 250, 1000]
+
+#: A key needs at least this many calls before an error rate means anything.
+#: One failure out of three is 33% and says nothing about the client.
+_MIN_CALLS_FOR_ERROR_RATE = 20
+
+#: "Zero wywolan od 14 dni" (§6.5). A key minted yesterday is new, not idle, so
+#: the age of the key counts too.
+_IDLE_DAYS = 14
+
+
+@router.get("/console/stats", summary="Aggregate traffic for the overview")
+async def console_stats(
+    _: Admin, window: str = Query("7d", pattern="^(24h|7d|30d)$")
+) -> dict[str, Any]:
+    """Tiles and series for `/admin/api` (§6.4, §6.5 pkt 1)."""
+    days = _WINDOWS[window]
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    events = await _query_events(since=since, limit=_STATS_ROW_LIMIT)
+
+    durations = sorted(int(e.get("duration_ms") or 0) for e in events)
+    billable = [e for e in events if int(e.get("credits") or 0) > 0]
+    errors = sum(1 for e in events if int(e.get("status_code") or 200) >= 500)
+    cached = sum(1 for e in events if e.get("cached"))
+    over_mcp = sum(1 for e in events if e.get("channel") == "mcp")
+
+    return {
+        "window": window,
+        "since": since.isoformat(),
+        # True when the cap was hit: the console must say "the last 20 000
+        # calls", not present a partial count as a total.
+        "truncated": len(events) >= _STATS_ROW_LIMIT,
+        "tiles": {
+            "requests": len(events),
+            "billable_requests": len(billable),
+            "clients": len({e.get("api_key_id") for e in events}),
+            "credits": sum(int(e.get("credits") or 0) for e in events),
+            "cache_hit_rate": _ratio(cached, len(events)),
+            "error_rate": _ratio(errors, len(events)),
+            "mcp_share": _ratio(over_mcp, len(events)),
+            **_percentiles(durations),
+            # Phase 9. Null rather than 0.00 zl, which would read as "we sold
+            # nothing" instead of "payments are not wired up yet".
+            "revenue_mtd": None,
         },
+        "traffic": _traffic_series(events, hourly=days <= 1),
+        "systems": _top_systems(events),
+        "statuses": _status_groups(events),
+        "durations": _duration_histogram(durations),
+    }
+
+
+def _ratio(part: int, total: int) -> float | None:
+    return round(part / total, 4) if total else None
+
+
+def _percentiles(sorted_durations: list[int]) -> dict[str, int | None]:
+    if not sorted_durations:
+        return {"p50": None, "p95": None, "p99": None}
+
+    def at(fraction: float) -> int:
+        index = min(len(sorted_durations) - 1, int(round(fraction * (len(sorted_durations) - 1))))
+        return sorted_durations[index]
+
+    return {"p50": at(0.50), "p95": at(0.95), "p99": at(0.99)}
+
+
+def _traffic_series(events: list[dict[str, Any]], hourly: bool) -> list[dict[str, Any]]:
+    """Calls over time, split REST vs MCP — which channel is growing (§6.5)."""
+    width = 13 if hourly else 10  # '2026-08-03T14' or '2026-08-03'
+    buckets: dict[str, dict[str, int]] = defaultdict(lambda: {"rest": 0, "mcp": 0})
+    for event in events:
+        bucket = str(event.get("created_at", ""))[:width]
+        if not bucket:
+            continue
+        channel = "mcp" if event.get("channel") == "mcp" else "rest"
+        buckets[bucket][channel] += 1
+    return [{"bucket": key, **value} for key, value in sorted(buckets.items())]
+
+
+def _top_systems(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What is actually being bought — the ten systems worth promoting."""
+    totals: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"requests": 0, "credits": 0}
     )
+    for event in events:
+        # Bundle calls name no single system; counted separately rather than
+        # dropped, because they are the most valuable call we serve.
+        system = event.get("system") or "bundle"
+        totals[system]["requests"] += 1
+        totals[system]["credits"] += int(event.get("credits") or 0)
+
+    ranked = sorted(
+        ({"system": name, **values} for name, values in totals.items()),
+        key=lambda row: row["requests"],
+        reverse=True,
+    )
+    return ranked[:10]
+
+
+def _status_groups(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """2xx / 4xx / 429 / 5xx. 429 is split out: throttling is our decision, not
+    the client's mistake, and it means something different from a bad request."""
+    groups = {"2xx": 0, "4xx": 0, "429": 0, "5xx": 0}
+    for event in events:
+        status = int(event.get("status_code") or 200)
+        if status == 429:
+            groups["429"] += 1
+        elif status >= 500:
+            groups["5xx"] += 1
+        elif status >= 400:
+            groups["4xx"] += 1
+        else:
+            groups["2xx"] += 1
+    return [{"group": name, "count": count} for name, count in groups.items()]
+
+
+def _duration_histogram(sorted_durations: list[int]) -> list[dict[str, Any]]:
+    labels = [f"<{_DURATION_BUCKETS[0]}"]
+    labels += [
+        f"{low}-{high}"
+        for low, high in zip(_DURATION_BUCKETS, _DURATION_BUCKETS[1:])
+    ]
+    labels.append(f">{_DURATION_BUCKETS[-1]}")
+
+    counts = [0] * len(labels)
+    for duration in sorted_durations:
+        index = len(_DURATION_BUCKETS)
+        for position, edge in enumerate(_DURATION_BUCKETS):
+            if duration < edge:
+                index = position
+                break
+        counts[index] += 1
+    return [
+        {"bucket": label, "count": count} for label, count in zip(labels, counts)
+    ]
+
+
+@router.get("/console/events", summary="Recent calls, filterable")
+async def console_events(
+    _: Admin,
+    limit: int = Query(1_000, ge=1, le=5_000),
+    days: int = Query(30, ge=1, le=365),
+    key_id: str | None = Query(None),
+    channel: str | None = Query(None, pattern="^(rest|mcp)$"),
+    status: int | None = Query(None, ge=100, le=599),
+    endpoint: str | None = Query(None),
+    request_id: str | None = Query(None),
+    billable: str | None = Query(None, pattern="^(paid|free)$"),
+) -> dict[str, Any]:
+    """The last N calls (§6.5 pkt 4).
+
+    `request_id` is the important filter: a customer quotes one in a support
+    ticket and this turns "something broke yesterday" into a row.
+    """
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    events = await _query_events(
+        since=since,
+        limit=limit,
+        key_ids=[key_id] if key_id else None,
+        channel=channel,
+        status=status,
+        endpoint=endpoint,
+        request_id=request_id,
+        billable=billable,
+    )
+    prefixes = {r.key_id: r.key_prefix for r in get_store().all_keys()}
+    return {
+        "events": [
+            {
+                **_event_row(event),
+                "api_key_id": event.get("api_key_id"),
+                # So the table can show `sk_live_a1b2` instead of an opaque id.
+                "key_prefix": prefixes.get(str(event.get("api_key_id"))),
+            }
+            for event in events
+        ],
+        "truncated": len(events) >= limit,
+    }
+
+
+@router.get("/console/keys", summary="Every key, with the console's filters")
+async def console_keys(
+    _: Admin,
+    filter_by: str = Query(
+        "all", alias="filter", pattern="^(all|near_limit|idle|errors|revoked)$"
+    ),
+    days: int = Query(30, ge=1, le=365),
+) -> dict[str, Any]:
+    """The operator's key list and the three filters that do real work (§6.5).
+
+    Each filter answers a question with an action attached: who to upsell before
+    they hit the wall, who to win back before they leave, and whose problems are
+    ours rather than theirs.
+    """
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=days)
+    events = await _query_events(since=since, limit=_STATS_ROW_LIMIT)
+
+    per_key: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"requests": 0, "errors": 0, "credits": 0}
+    )
+    for event in events:
+        stats = per_key[str(event.get("api_key_id"))]
+        stats["requests"] += 1
+        stats["credits"] += int(event.get("credits") or 0)
+        if int(event.get("status_code") or 200) >= 500:
+            stats["errors"] += 1
+
+    rows = []
+    for record in get_store().all_keys():
+        stats = per_key.get(record.key_id, {"requests": 0, "errors": 0, "credits": 0})
+        usage_ratio = (
+            record.credits_used / record.credits_limit if record.credits_limit else 0.0
+        )
+        error_rate = _ratio(stats["errors"], stats["requests"])
+        rows.append(
+            {
+                **_public(record),
+                "user_id": record.user_id,
+                "usage_ratio": round(usage_ratio, 4),
+                "requests": stats["requests"],
+                "credits_in_window": stats["credits"],
+                "errors_5xx": stats["errors"],
+                "error_rate": error_rate,
+                "idle_days": _idle_days(record, now),
+            }
+        )
+
+    return {"keys": [row for row in rows if _passes(row, filter_by)], "filter": filter_by}
+
+
+def _idle_days(record: ApiKeyRecord, now: datetime) -> int | None:
+    """Days since the last call, or since the key was minted if never used."""
+    reference = record.last_used_at or record.created_at
+    if reference is None:
+        return None
+    return max(0, (now - reference).days)
+
+
+def _passes(row: dict[str, Any], filter_by: str) -> bool:
+    revoked = row["revoked_at"] is not None
+    if filter_by == "revoked":
+        return revoked
+    if filter_by == "all":
+        return True
+    if revoked:
+        # A revoked key cannot be upsold, won back, or broken on our side.
+        return False
+    if filter_by == "near_limit":
+        return row["usage_ratio"] > 0.8
+    if filter_by == "idle":
+        return (row["idle_days"] or 0) >= _IDLE_DAYS
+    if filter_by == "errors":
+        return (
+            row["requests"] >= _MIN_CALLS_FOR_ERROR_RATE
+            and (row["error_rate"] or 0) > 0.01
+        )
+    return True
+
+
+@router.post("/console/keys", status_code=201, summary="Mint a key as the operator")
+async def console_create_key(
+    _: Admin,
+    name: Annotated[str, Body(embed=True)] = "default",
+    plan: Annotated[str, Body(embed=True)] = "free",
+    user_id: Annotated[str | None, Body(embed=True)] = None,
+    entitlements: Annotated[list[str] | None, Body(embed=True)] = None,
+) -> dict[str, Any]:
+    """Like `POST /admin/keys`, but the account is optional.
+
+    The operator mints keys that belong to nobody yet — the landing page's demo
+    key, a partner's trial — and the schema allows `user_id` to be null for
+    exactly that. The customer route keeps requiring one, because a key created
+    from the dashboard without an owner would be unreachable.
+    """
+    if plan not in PLANS:
+        raise ApiError(
+            "INVALID_REQUEST",
+            f"Unknown plan {plan!r}. Expected one of: {', '.join(sorted(PLANS))}.",
+            field="plan",
+        )
+
+    store = get_store()
+    if not isinstance(store, PersistentKeyStore):
+        raise ApiError(
+            "CALCULATION_ERROR",
+            "Refusing to mint a key without durable storage: it would stop "
+            "working at the next restart.",
+        )
+
+    raw, record = await store.create_persistent(
+        name=name, plan=plan, user_id=user_id, entitlements=entitlements
+    )
+    logger.info("Operator wydal klucz %s (%s, plan %s)", record.key_id, name, plan)
+    return {"key": raw, **_public(record)}
+
+
+@router.get("/console/keys/{key_id}", summary="One key in detail")
+async def console_key_detail(
+    _: Admin,
+    key_id: Annotated[str, Path()],
+    days: int = Query(30, ge=1, le=365),
+) -> dict[str, Any]:
+    record = get_store().get_by_id(key_id)
+    if record is None:
+        raise ApiError("UNKNOWN_KNOWLEDGE_KEY", "No such key.")
+
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    events = await _load_events([key_id], since)
+
+    systems: dict[str, int] = defaultdict(int)
+    for event in events:
+        systems[str(event.get("system") or "bundle")] += 1
+
+    return {
+        "key": {**_public(record), "user_id": record.user_id},
+        "totals": _totals([record], events),
+        "daily": _daily(events),
+        "systems": [
+            {"system": name, "requests": count}
+            for name, count in sorted(
+                systems.items(), key=lambda item: item[1], reverse=True
+            )
+        ],
+        "recent": [_event_row(event) for event in events[:100]],
+    }
+
+
+@router.patch("/console/keys/{key_id}", summary="Change a plan, grant credits")
+async def console_update_key(
+    _: Admin,
+    key_id: Annotated[str, Path()],
+    reason: Annotated[str, Body(embed=True)],
+    plan: Annotated[str | None, Body(embed=True)] = None,
+    entitlements: Annotated[list[str] | None, Body(embed=True)] = None,
+    credits_grant: Annotated[int, Body(embed=True)] = 0,
+) -> dict[str, Any]:
+    """Edit a key, on the record.
+
+    `reason` is required. There is no audit table yet — it arrives with payments
+    in phase 9, where money-adjacent changes start accumulating — so for now the
+    reason goes to the process log, which is at least somewhere a question three
+    months from now can be answered from.
+
+    Granting credits raises the limit rather than lowering the used count: what
+    a customer consumed is a fact and editing it would destroy the only record
+    of it. The grant is visible as a limit that no longer matches the plan.
+    """
+    if not reason.strip():
+        raise ApiError(
+            "INVALID_REQUEST",
+            "A reason is required: this is the only audit trail there is.",
+            field="reason",
+        )
+
+    store = get_store()
+    record = store.get_by_id(key_id)
+    if record is None:
+        raise ApiError("UNKNOWN_KNOWLEDGE_KEY", "No such key.")
+
+    changes: dict[str, Any] = {}
+
+    if plan is not None:
+        if plan not in PLANS:
+            raise ApiError(
+                "INVALID_REQUEST",
+                f"Unknown plan {plan!r}. Expected one of: {', '.join(sorted(PLANS))}.",
+                field="plan",
+            )
+        settings = PLANS[plan]
+        record.plan = plan
+        # A plan is its numbers. Carrying the old limits across would leave the
+        # word "business" attached to free-tier quotas.
+        record.credits_limit = settings["credits"]
+        record.rate_limit_rpm = settings["rate_limit_rpm"]
+        record.entitlements = list(settings["entitlements"])
+        changes.update(
+            plan=plan,
+            credits_limit=record.credits_limit,
+            rate_limit_rpm=record.rate_limit_rpm,
+            entitlements=record.entitlements,
+        )
+
+    if entitlements is not None:
+        record.entitlements = list(entitlements)
+        changes["entitlements"] = record.entitlements
+
+    if credits_grant:
+        if credits_grant < 0:
+            raise ApiError(
+                "INVALID_REQUEST",
+                "Credits can be granted, not taken back. Change the plan instead.",
+                field="credits_grant",
+            )
+        record.credits_limit += credits_grant
+        changes["credits_limit"] = record.credits_limit
+
+    if not changes:
+        raise ApiError("INVALID_REQUEST", "Nothing to change.")
+
+    logger.info(
+        "Operator zmienil klucz %s: %s; powod: %s", key_id, changes, reason.strip()
+    )
+
+    # Written now, not at the next flush: rare, consequential, and a plan change
+    # lost to a restart would be discovered as a billing complaint.
+    if isinstance(store, PersistentKeyStore):
+        await store.persist_fields(key_id, changes)
+
+    return {"key": {**_public(record), "user_id": record.user_id}, "changed": changes}
+
+
+@router.post("/console/keys/{key_id}/revoke", summary="Revoke any key")
+async def console_revoke_key(
+    _: Admin, key_id: Annotated[str, Path()]
+) -> dict[str, Any]:
+    """Revoke without an account id.
+
+    The customer route requires `user_id` and must keep requiring it. The
+    operator route cannot: a demo or partner key has no owner at all, and there
+    is no account to check it against.
+    """
+    store = get_store()
+    if store.get_by_id(key_id) is None:
+        raise ApiError("UNKNOWN_KNOWLEDGE_KEY", "No such key.")
+
+    if isinstance(store, PersistentKeyStore):
+        revoked = await store.revoke_persistent(key_id)
+    else:
+        revoked = store.revoke_by_id(key_id)
+
+    logger.info("Operator odwolal klucz %s", key_id)
+    return {"revoked": revoked, "key_id": key_id}
+
+
+@router.get("/console/clients", summary="OAuth clients registered through DCR")
+async def console_clients(_: Admin) -> dict[str, Any]:
+    return {"clients": get_provider().describe_clients()}
+
+
+@router.post("/console/clients/{client_id}/block", summary="Block an OAuth client")
+async def console_block_client(
+    _: Admin, client_id: Annotated[str, Path()]
+) -> dict[str, Any]:
+    """The button for an application misbehaving. Takes effect immediately."""
+    blocked = await get_provider().block_client(client_id)
+    if not blocked:
+        raise ApiError(
+            "UNKNOWN_KNOWLEDGE_KEY",
+            "No such OAuth client, or it is already blocked.",
+        )
+    logger.info("Operator zablokowal klienta OAuth %s", client_id)
+    return {"blocked": True, "client_id": client_id}
+
+
+@router.get("/console/health", summary="Process and machine health")
+async def console_health(_: Admin) -> dict[str, Any]:
+    """Health, with the §2.5 thresholds attached (§6.5 pkt 5).
+
+    The thresholds travel with the numbers so the page draws warning lines
+    without keeping a second copy of them, and so the alerting added in phase 10
+    reads the same definition rather than a similar one.
+    """
+    settings = get_settings()
+    return {
+        "engine_version": ENGINE_VERSION,
+        "process": {
+            "uptime_seconds": process_uptime_seconds(),
+            "environment": settings.env,
+            "persistent_storage": get_storage() is not None,
+            "redis": settings.use_redis,
+            "keys_loaded": len(get_store().all_keys()),
+        },
+        "system": read_system_health(),
+        "calculations": {"slots": settings.max_concurrent_calculations},
+        # Transits do not go through a queue yet — that is a deployment task
+        # (§2.5, DEFERRED_VPS_TASKS 5). Reporting depth 0 would say "the queue is
+        # empty", which is a different and untrue statement.
+        "queue": {
+            "available": False,
+            "reason": (
+                "Tranzyty nie ida jeszcze przez kolejke RQ. Wchodzi razem "
+                "z wdrozeniem API na VPS (Faza 10)."
+            ),
+        },
+        "thresholds": THRESHOLDS,
+    }
