@@ -32,8 +32,15 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Body, Depends, Path, Query, Request
 
 from eldermind_core import ENGINE_VERSION
+from eldermind_core.profile import ALL_SYSTEMS
 
-from app.auth import PLANS, ApiKeyRecord, PersistentKeyStore, get_store
+from app.auth import (
+    PLANS,
+    ApiKeyRecord,
+    PersistentKeyStore,
+    get_store,
+    system_allowance,
+)
 from app.config import get_settings
 from app.errors import ApiError
 from app.health import THRESHOLDS, process_uptime_seconds, read_system_health
@@ -90,6 +97,11 @@ def _public(record: ApiKeyRecord) -> dict[str, Any]:
         "name": record.name,
         "plan": record.plan,
         "entitlements": record.entitlements,
+        # How many systems this key's plan lets the holder pick, null when the
+        # plan grants a fixed set. Sent so the dashboard does not have to keep
+        # its own copy of the plan table — a copy that would drift the first
+        # time an allowance changed here and nowhere else.
+        "included_systems": system_allowance(record.plan),
         "credits_limit": record.credits_limit,
         "credits_used": record.credits_used,
         "credits_remaining": record.credits_remaining,
@@ -146,6 +158,83 @@ async def create_key(
         name=name, plan=plan, user_id=user_id, locale=locale
     )
     return {"key": raw, **_public(record)}
+
+
+@router.patch("/keys/{key_id}/systems", summary="Choose which systems a key covers")
+async def choose_key_systems(
+    _: Admin,
+    key_id: Annotated[str, Path()],
+    user_id: Annotated[str, Body(embed=True)],
+    systems: Annotated[list[str], Body(embed=True)],
+) -> dict[str, Any]:
+    """Set the systems a Starter key covers, for the customer who owns it.
+
+    Separate from the operator's `PATCH /console/keys/{key_id}`, which can set
+    any entitlement on any key and demands a written reason. This one is the
+    customer acting on their own key inside what they already bought, so it
+    needs no reason — but it does need the two limits the operator route
+    deliberately does not have: the account must own the key, and the choice
+    cannot exceed what the plan includes.
+
+    Re-choosing is allowed and immediate. A customer who picked BaZi in January
+    and needs Vedic in March would otherwise have to cancel and resubscribe, and
+    the plan is sold as "one system of your choice", not "one system, once".
+    """
+    store = get_store()
+    record = store.get_by_id(key_id)
+    if record is None or record.user_id != user_id:
+        # Same wording as the revoke route: a key on another account and a key
+        # that never existed must be indistinguishable from outside.
+        raise ApiError("UNKNOWN_KNOWLEDGE_KEY", "No such key on this account.")
+
+    allowance = system_allowance(record.plan)
+    if allowance is None:
+        raise ApiError(
+            "INVALID_REQUEST",
+            (
+                f"The {record.plan} plan does not work by selection — it already "
+                f"grants what it grants. Nothing to choose here."
+            ),
+            field="systems",
+        )
+
+    # Order and repetition are not part of the choice; the set is.
+    chosen = sorted(set(systems))
+
+    unknown = [system for system in chosen if system not in ALL_SYSTEMS]
+    if unknown:
+        raise ApiError(
+            "INVALID_REQUEST",
+            (
+                f"Unknown system(s): {', '.join(unknown)}. Expected any of: "
+                f"{', '.join(sorted(ALL_SYSTEMS))}."
+            ),
+            field="systems",
+        )
+
+    if len(chosen) > allowance:
+        raise ApiError(
+            "INVALID_REQUEST",
+            (
+                f"The {record.plan} plan includes {allowance} system(s) and "
+                f"{len(chosen)} were selected. Additional systems are sold as "
+                f"add-ons; this endpoint cannot grant them."
+            ),
+            field="systems",
+        )
+
+    record.entitlements = chosen
+    changes = {"entitlements": chosen}
+
+    logger.info("Klient wybral systemy dla klucza %s: %s", key_id, chosen)
+
+    # Written immediately rather than at the next flush, for the same reason a
+    # plan change is: losing this to a restart looks to the customer like the
+    # key silently reverting to answering 403.
+    if isinstance(store, PersistentKeyStore):
+        await store.persist_fields(key_id, changes)
+
+    return {"key": _public(record), "included_systems": allowance}
 
 
 @router.delete("/keys/{key_id}", summary="Revoke a key")

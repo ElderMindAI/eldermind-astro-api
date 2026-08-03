@@ -111,14 +111,46 @@ def test_both_billing_cycles_are_reachable(configured):
         ("all_access:weekly=800001", "cykl rozliczeniowy"),
         ("premium:monthly=800001", "ktorego nie ma"),
         ("all_access:monthly=1,business:monthly=1", "dwa razy"),
-        # `starter` grants nothing until the pick-a-system screen exists.
-        ("starter:monthly=800009", "403 na kazdym endpoincie"),
     ],
 )
 def test_broken_configuration_fails_loudly(raw, fragment):
     with pytest.raises(VariantConfigError) as failure:
         parse_variants(raw)
     assert fragment in str(failure.value)
+
+
+def test_a_plan_granting_nothing_at_all_is_still_unsellable():
+    """The guard that used to block Starter, narrowed rather than removed.
+
+    Starter passes now because its emptiness is deliberate — it sells a choice,
+    and the customer fills the key from the dashboard. A plan that is empty with
+    no way to fill it would still take money and answer 403 on every call, so
+    that case has to keep failing.
+    """
+    hollow = {
+        "hollow": {
+            "credits": 1_000,
+            "rate_limit_rpm": 10,
+            "entitlements": [],
+            "included_systems": None,
+        }
+    }
+
+    with pytest.raises(VariantConfigError) as failure:
+        parse_variants("hollow:monthly=800009", plans=hollow)
+    assert "403 na kazdym endpoincie" in str(failure.value)
+
+
+def test_starter_is_sellable_now_that_its_systems_can_be_chosen():
+    """The pick-a-system endpoint is what unblocked this.
+
+    Kept as a test rather than deleted with the old one: this is the assertion
+    that would catch someone reverting `included_systems` and quietly making a
+    plan on the price list unsellable again.
+    """
+    variants = parse_variants("starter:monthly=800009")
+
+    assert variants["800009"].plan == "starter"
 
 
 def test_no_configuration_means_the_module_is_off(client):

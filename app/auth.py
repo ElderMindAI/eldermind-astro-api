@@ -71,6 +71,7 @@ PLANS: dict[str, dict[str, Any]] = {
         "entitlements": [ALL_ENTITLEMENTS],
         "max_detail": "standard",
         "transits": False,
+        "included_systems": None,
     },
     "starter": {
         "credits": 5_000,
@@ -81,8 +82,12 @@ PLANS: dict[str, dict[str, Any]] = {
         # are derived from the Western chart and cut across the catalogue, so
         # including them here would hand a single-system plan a second system by
         # the back door — and the plan's own feature list never promised them.
-        # Revisit when the pick-a-system screen exists and Starter can be sold.
         "transits": False,
+        # The plan sells a *choice*, so `entitlements` above stays empty and the
+        # customer's pick lands on their key instead. One included; §5.3 sells
+        # each additional system at 19 zł a month, which will raise this per key
+        # once add-ons exist — hence a number here rather than a boolean.
+        "included_systems": 1,
     },
     "all_access": {
         "credits": 25_000,
@@ -90,6 +95,7 @@ PLANS: dict[str, dict[str, Any]] = {
         "entitlements": [ALL_ENTITLEMENTS],
         "max_detail": "full",
         "transits": True,
+        "included_systems": None,
     },
     "business": {
         "credits": 150_000,
@@ -97,8 +103,21 @@ PLANS: dict[str, dict[str, Any]] = {
         "entitlements": [ALL_ENTITLEMENTS],
         "max_detail": "full",
         "transits": True,
+        "included_systems": None,
     },
 }
+
+
+def system_allowance(plan: str) -> int | None:
+    """How many systems this plan lets the holder choose, or None for no choice.
+
+    None means the plan's `entitlements` are final — every tier except Starter
+    either grants the wildcard or grants nothing. A number means the key starts
+    empty and the customer fills it, which is why `assert_entitled` has to tell
+    those two states apart: "your plan does not include Vedic" and "you have not
+    picked your system yet" look identical in the data and need opposite advice.
+    """
+    return PLANS.get(plan, PLANS["free"]).get("included_systems")
 
 
 #: Usage thresholds that earn the customer an email (§5.6), as whole percents.
@@ -725,6 +744,30 @@ def reset_store() -> None:
 def assert_entitled(record: ApiKeyRecord, systems: list[str]) -> None:
     """Entitlements before credits — the two failures need different answers."""
     missing = [system for system in systems if not record.allows(system)]
+    if not missing:
+        return
+
+    # A plan that sells a choice starts every key empty, so "not entitled" here
+    # usually means "has not chosen yet" — a customer who just paid, and whose
+    # fix is two clicks rather than another invoice. Telling them to upgrade
+    # would be both wrong and insulting.
+    allowance = system_allowance(record.plan)
+    if allowance is not None and not record.entitlements:
+        raise ApiError(
+            "SYSTEMS_NOT_CHOSEN",
+            (
+                f"This key has no systems selected yet. The {record.plan} plan "
+                f"includes {allowance}: choose in the dashboard under your key, "
+                f"and the choice takes effect immediately. Nothing further is "
+                f"owed — this is not a billing problem."
+            ),
+            extra={
+                "dashboard_url": "https://eldermind.io/pl/dashboard",
+                "included_systems": allowance,
+                "systems": missing,
+            },
+        )
+
     if missing:
         raise ApiError(
             "SYSTEM_NOT_ENTITLED",

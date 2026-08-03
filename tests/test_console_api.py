@@ -25,17 +25,9 @@ from app.auth import PLANS, UsageEvent, get_store
 from app.config import get_settings
 from app.main import create_app
 
-ADMIN_KEY = "adm_test_secret"
-ADMIN = {"Authorization": f"Bearer {ADMIN_KEY}"}
-
-
-@pytest.fixture
-def admin_client(monkeypatch) -> TestClient:
-    monkeypatch.setenv("ELDERMIND_ADMIN_API_KEY", ADMIN_KEY)
-    get_settings.cache_clear()
-    with TestClient(create_app()) as client:
-        yield client
-    get_settings.cache_clear()
+# Both moved to conftest.py when the commerce tests started driving /admin/*
+# too; re-exported here so the many references below read unchanged.
+from tests.conftest import ADMIN, ADMIN_KEY  # noqa: E402,F401
 
 
 def event(

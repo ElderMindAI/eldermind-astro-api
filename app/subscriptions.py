@@ -138,15 +138,17 @@ def parse_variants(
                 f"Wariant {variant_id} wskazuje na plan {plan!r}, ktorego nie ma "
                 f"w PLANS. Dostepne plany: {', '.join(sorted(plans))}."
             )
-        if not plans[plan]["entitlements"]:
-            # `starter` is the case this catches: §5.3 sells it as "one system
-            # of your choice", so `PLANS` grants it nothing until the
-            # pick-a-system screen exists. Selling it now would take money and
-            # then answer 403 on every call.
+        if not plans[plan]["entitlements"] and not plans[plan].get("included_systems"):
+            # The guard still stands, only its reason narrowed. A plan with no
+            # entitlements answers 403 on every call — unless it sells a choice,
+            # in which case the key starts empty on purpose and the customer
+            # fills it from the dashboard. `starter` used to fail here for the
+            # second reason; now it passes, and only a genuinely empty plan is
+            # caught.
             raise VariantConfigError(
-                f"Plan {plan!r} nie ma zadnych uprawnien w PLANS, wiec klient, "
-                "ktory go kupi, dostanie 403 na kazdym endpoincie. Nie sprzedawaj "
-                "go, dopoki nie ma ekranu wyboru systemu."
+                f"Plan {plan!r} nie ma ani uprawnien w PLANS, ani systemow do "
+                "wyboru, wiec klient, ktory go kupi, dostanie 403 na kazdym "
+                "endpoincie. Nie sprzedawaj go w tym stanie."
             )
         if variant_id in variants:
             raise VariantConfigError(

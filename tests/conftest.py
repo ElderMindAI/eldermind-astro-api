@@ -86,3 +86,25 @@ def anonymous_client() -> TestClient:
 def store():
     """The key store, already seeded with the development key."""
     return get_store()
+
+
+#: The operator credential the `/admin/*` routes expect. Lives here rather than
+#: in one test module because two of them now drive those routes: the console
+#: tests, and the commerce tests covering the customer's own key operations.
+ADMIN_KEY = "adm_test_secret"
+ADMIN = {"Authorization": f"Bearer {ADMIN_KEY}"}
+
+
+@pytest.fixture
+def admin_client(monkeypatch) -> TestClient:
+    """A client holding the operator key.
+
+    The settings cache is cleared on both sides: the key is read once at
+    startup, so setting the variable without clearing would have no effect, and
+    leaving it set would hand the credential to every test that ran afterwards.
+    """
+    monkeypatch.setenv("ELDERMIND_ADMIN_API_KEY", ADMIN_KEY)
+    get_settings.cache_clear()
+    with TestClient(create_app()) as test_client:
+        yield test_client
+    get_settings.cache_clear()

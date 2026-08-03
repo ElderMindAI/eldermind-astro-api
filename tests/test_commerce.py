@@ -13,6 +13,8 @@ from fastapi.testclient import TestClient
 
 from app.auth import KeyStore, generate_key, key_prefix
 
+from tests.conftest import ADMIN
+
 from tests.conftest import AUTH, SUBJECT
 
 
@@ -123,6 +125,144 @@ def test_bundle_is_blocked_when_any_system_is_unentitled(
     )
     assert response.status_code == 403
     assert len(response.json()["error"]["systems"]) == 7
+
+
+# --- Choosing systems (Starter) --------------------------------------------
+#
+# Starter sells "one system of your choice", so its keys start with nothing and
+# the customer fills them in. That makes an empty entitlement list a normal
+# state on this plan rather than a broken one, and the two have to be told
+# apart: "your plan does not include Vedic" and "you have not chosen yet" look
+# identical in the data and need opposite advice.
+
+
+def test_unchosen_starter_key_is_told_to_choose_not_to_upgrade(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    raw, _ = store.create(plan="starter")
+    response = anonymous_client.post(
+        "/v1/bazi/chart",
+        json={"subject": SUBJECT},
+        headers={"Authorization": f"Bearer {raw}"},
+    )
+
+    assert response.status_code == 403
+    error = response.json()["error"]
+    assert error["code"] == "SYSTEMS_NOT_CHOSEN"
+    assert error["included_systems"] == 1
+    # The fix is two clicks, not another invoice — so no upgrade link.
+    assert "dashboard_url" in error
+    assert "upgrade_url" not in error
+
+
+def test_a_chosen_starter_key_works_and_stays_limited(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    raw, record = store.create(plan="starter", entitlements=["bazi"])
+    headers = {"Authorization": f"Bearer {raw}"}
+
+    assert (
+        anonymous_client.post(
+            "/v1/bazi/chart", json={"subject": SUBJECT}, headers=headers
+        ).status_code
+        == 200
+    )
+
+    # Having chosen, the other systems are a genuine plan limit again — so the
+    # advice flips back to upgrading.
+    denied = anonymous_client.post(
+        "/v1/vedic/chart", json={"subject": SUBJECT}, headers=headers
+    )
+    assert denied.status_code == 403
+    assert denied.json()["error"]["code"] == "SYSTEM_NOT_ENTITLED"
+    assert record.entitlements == ["bazi"]
+
+
+def test_customer_can_choose_and_rechoose_within_the_allowance(
+    admin_client: TestClient, store: KeyStore
+) -> None:
+    """Sold as "one system of your choice", not "one system, once"."""
+    _, record = store.create(plan="starter", user_id="acct-1")
+
+    first = admin_client.patch(
+        f"/admin/keys/{record.key_id}/systems",
+        json={"user_id": "acct-1", "systems": ["bazi"]},
+        headers=ADMIN,
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["key"]["entitlements"] == ["bazi"]
+
+    second = admin_client.patch(
+        f"/admin/keys/{record.key_id}/systems",
+        json={"user_id": "acct-1", "systems": ["vedic"]},
+        headers=ADMIN,
+    )
+    assert second.status_code == 200
+    assert record.entitlements == ["vedic"]
+
+
+def test_choice_cannot_exceed_the_allowance(
+    admin_client: TestClient, store: KeyStore
+) -> None:
+    _, record = store.create(plan="starter", user_id="acct-1")
+
+    response = admin_client.patch(
+        f"/admin/keys/{record.key_id}/systems",
+        json={"user_id": "acct-1", "systems": ["bazi", "vedic"]},
+        headers=ADMIN,
+    )
+
+    assert response.status_code == 400
+    assert record.entitlements == [], "a rejected choice must change nothing"
+
+
+def test_unknown_system_names_are_rejected(
+    admin_client: TestClient, store: KeyStore
+) -> None:
+    """Otherwise a typo becomes a key entitled to a system that never runs."""
+    _, record = store.create(plan="starter", user_id="acct-1")
+
+    response = admin_client.patch(
+        f"/admin/keys/{record.key_id}/systems",
+        json={"user_id": "acct-1", "systems": ["astrology"]},
+        headers=ADMIN,
+    )
+
+    assert response.status_code == 400
+    assert record.entitlements == []
+
+
+def test_choosing_is_refused_on_a_plan_that_grants_everything(
+    admin_client: TestClient, store: KeyStore
+) -> None:
+    """All Access has nothing to choose; silently accepting would let a customer
+    narrow their own key and then report it as systems going missing."""
+    _, record = store.create(plan="all_access", user_id="acct-1")
+
+    response = admin_client.patch(
+        f"/admin/keys/{record.key_id}/systems",
+        json={"user_id": "acct-1", "systems": ["bazi"]},
+        headers=ADMIN,
+    )
+
+    assert response.status_code == 400
+    assert record.allows("vedic"), "the key must be untouched"
+
+
+def test_one_account_cannot_choose_systems_on_another_accounts_key(
+    admin_client: TestClient, store: KeyStore
+) -> None:
+    """The ownership check is what keeps a panel bug from crossing accounts."""
+    _, record = store.create(plan="starter", user_id="acct-1")
+
+    response = admin_client.patch(
+        f"/admin/keys/{record.key_id}/systems",
+        json={"user_id": "acct-2", "systems": ["bazi"]},
+        headers=ADMIN,
+    )
+
+    assert response.status_code == 404
+    assert record.entitlements == []
 
 
 # --- Payload depth ---------------------------------------------------------
