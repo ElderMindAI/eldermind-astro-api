@@ -189,6 +189,14 @@ def create_app() -> FastAPI:
     # Optional at import time so the REST service still starts if the MCP SDK
     # is not installed — useful for a minimal deployment, and it keeps the test
     # suite runnable without it.
+    #
+    # **But never optional in production.** `mcp` sits in
+    # `[project.optional-dependencies]`, so the obvious `pip install -e .` from
+    # a clean checkout produces an environment without it — and this handler
+    # would then start a service that looks entirely healthy (`/health` 200,
+    # every REST route present) while missing the thing the product is sold on.
+    # A chat connector pointed at it gets a 404 and no explanation. Failing the
+    # deploy is the correct outcome; the fix is `pip install -e ".[mcp]"`.
     try:
         from app.mcp_mount import make_authenticated_mcp_app
 
@@ -196,7 +204,13 @@ def create_app() -> FastAPI:
         app.mount("/mcp", mounted.app)
         # Picked up by `lifespan` above, which must run the session manager.
         app.state.mcp_server = mounted.server
-    except ImportError:  # pragma: no cover - exercised only without the SDK
+    except ImportError as exc:  # pragma: no cover - exercised only without the SDK
+        if settings.is_production:
+            raise RuntimeError(
+                "Refusing to start: the MCP SDK is missing, so /mcp would not "
+                "exist and the service would look healthy without it. "
+                'Install with: pip install -e ".[mcp]"'
+            ) from exc
         app.state.mcp_server = None
 
     @app.get("/health", response_model=HealthResponse, tags=["meta"], summary="Liveness")

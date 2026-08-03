@@ -34,6 +34,13 @@ dev = [
     "pytest==9.1.1",
     "pytest-asyncio==1.4.0",
 ]
+# Opcjonalne wylacznie po to, zeby zestaw testow chodzil bez SDK.
+# NA PRODUKCJI OBOWIAZKOWE: `pip install -e ".[mcp]"`.
+#
+# Bez tego ekstrasa `pip install -e .` daje serwis, ktory wstaje, odpowiada 200
+# na /health i ma komplet tras REST - ale nie ma /mcp, czyli tego, na czym
+# opiera sie produkt. Dlatego `create_app()` odmawia startu przy
+# ELDERMIND_ENV=production, zamiast pozwolic temu przejsc niezauwazenie.
 mcp = [
     "mcp==2.0.0",
 ]
