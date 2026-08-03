@@ -82,7 +82,7 @@ async def test_written_row_never_contains_the_plaintext_key(
 
     serialised = repr(storage.inserted[0][1])
     assert raw not in serialised
-    assert "$argon2id$" in serialised
+    assert "hmac-sha256$" in serialised
 
 
 async def test_failed_write_does_not_leave_a_phantom_key(

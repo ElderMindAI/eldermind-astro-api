@@ -11,7 +11,14 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from app.auth import KeyStore, generate_key, key_prefix
+from app.auth import (
+    KeyStore,
+    generate_key,
+    hash_key,
+    key_prefix,
+    verify_key_hash,
+)
+from app.config import get_settings
 
 from tests.conftest import ADMIN
 
@@ -26,7 +33,7 @@ def test_plaintext_key_is_never_stored(store: KeyStore) -> None:
     raw, record = store.create(name="leak test", plan="all_access")
 
     assert raw not in record.key_hash
-    assert record.key_hash.startswith("$argon2id$")
+    assert record.key_hash.startswith("hmac-sha256$")
     # The prefix is deliberately non-secret: it is what the dashboard shows.
     assert record.key_prefix == raw[:12]
     assert len(record.key_prefix) < len(raw)
@@ -36,6 +43,82 @@ def test_key_verification_round_trip(store: KeyStore) -> None:
     raw, record = store.create()
     assert store.verify(raw) is record
     assert store.verify(generate_key()) is None
+
+
+def test_hash_depends_on_the_pepper(monkeypatch) -> None:
+    """The pepper is the whole point: without it the database is enough.
+
+    `key_lookup` is an unpeppered SHA-256 sitting in the same row, so anyone who
+    can write to `api_keys` could pick both columns and mint themselves a key.
+    They can only do that if `key_hash` is computable from the key alone.
+    """
+    raw = generate_key()
+
+    get_settings.cache_clear()
+    monkeypatch.setenv("ELDERMIND_KEY_PEPPER", "a" * 40)
+    first = hash_key(raw)
+
+    get_settings.cache_clear()
+    monkeypatch.setenv("ELDERMIND_KEY_PEPPER", "b" * 40)
+    second = hash_key(raw)
+
+    assert first != second, "hash ignored the pepper — the database alone forges keys"
+    assert not verify_key_hash(first, raw), "a hash from another pepper verified"
+    assert verify_key_hash(second, raw)
+
+    get_settings.cache_clear()
+
+
+def test_keys_hashed_with_argon2id_still_verify() -> None:
+    """Rows minted before the HMAC scheme can never be rewritten.
+
+    The plaintext they were derived from was shown once and discarded, so the
+    only way those keys keep working is if `verify` still reads the old format.
+    Deleting this branch would silently kill every key issued before the change.
+    """
+    from argon2 import PasswordHasher
+
+    raw = generate_key()
+    legacy = PasswordHasher().hash(raw)
+
+    assert legacy.startswith("$argon2id$")
+    assert verify_key_hash(legacy, raw)
+    assert not verify_key_hash(legacy, generate_key())
+
+
+def test_production_refuses_to_start_without_a_pepper() -> None:
+    """An empty pepper still produces valid-looking hashes.
+
+    That is exactly why this has to fail at startup: the mistake is invisible
+    at runtime and would only surface as "the database leaked and the keys
+    turned out to be forgeable".
+    """
+    from app.config import Settings
+
+    base = {
+        "env": "production",
+        "use_redis": True,
+        "base_url": "https://api.eldermind.io",
+        "supabase_url": "https://x.supabase.co",
+        "supabase_service_role_key": "service-role",
+    }
+
+    with pytest.raises(RuntimeError, match="ELDERMIND_KEY_PEPPER"):
+        Settings(**base, key_pepper="").validate_production()
+
+    with pytest.raises(RuntimeError, match="ELDERMIND_KEY_PEPPER"):
+        Settings(**base, key_pepper="too-short").validate_production()
+
+    Settings(**base, key_pepper="x" * 32).validate_production()
+
+
+def test_unrecognised_hash_format_is_refused_not_guessed() -> None:
+    """A truncated or corrupt row must fail closed."""
+    raw = generate_key()
+
+    assert not verify_key_hash("", raw)
+    assert not verify_key_hash(raw, raw)
+    assert not verify_key_hash("sha256$deadbeef", raw)
 
 
 def test_revoked_key_stops_working(store: KeyStore) -> None:

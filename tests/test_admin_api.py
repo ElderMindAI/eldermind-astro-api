@@ -120,6 +120,7 @@ def test_listing_never_exposes_the_hash(admin_client: TestClient) -> None:
         "/admin/keys", params={"user_id": "user-a"}, headers=ADMIN
     ).text
 
+    assert "hmac-sha256$" not in body
     assert "$argon2id$" not in body
     assert "key_hash" not in body
 

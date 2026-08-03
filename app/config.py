@@ -98,6 +98,22 @@ class Settings(BaseSettings):
     #: admin router refuses everything — deny by default.
     admin_api_key: str = ""
 
+    #: Server-side secret mixed into every stored key hash (`app.auth.hash_key`).
+    #:
+    #: This is what makes the database alone insufficient to forge a key. The
+    #: row already carries `key_lookup`, a plain SHA-256 of the key, because
+    #: something has to index it; anyone who can *write* to `api_keys` could
+    #: therefore insert a row with a lookup and a hash of their own choosing and
+    #: hand themselves a Business-plan key. They cannot compute a valid HMAC
+    #: without this value.
+    #:
+    #: **Permanent, not rotatable.** The plaintext keys are never stored, so an
+    #: existing hash can never be recomputed under a new pepper. Changing or
+    #: losing this value invalidates every customer key in existence and the
+    #: only recovery is re-minting them by hand. Back it up wherever the
+    #: Supabase service-role key is backed up, and treat it with the same care.
+    key_pepper: str = ""
+
     # --- Development convenience ---
     #: Accepted as a bearer token when env != production. Never used in
     #: production: `Settings.validate_production()` rejects it outright.
@@ -120,6 +136,17 @@ class Settings(BaseSettings):
                 "ELDERMIND_SUPABASE_URL and ELDERMIND_SUPABASE_SERVICE_ROLE_KEY "
                 "must be set in production (without them every restart silently "
                 "invalidates every customer's API key)"
+            )
+        # Refusing to start beats starting with an empty pepper: an empty one
+        # still produces valid-looking hashes, so the mistake would surface
+        # months later as "the database leaked and the keys were forgeable"
+        # rather than immediately as a failed deploy.
+        if len(self.key_pepper) < 32:
+            problems.append(
+                "ELDERMIND_KEY_PEPPER must be set in production and at least 32 "
+                "characters (it is what stops a database write from forging a "
+                "working API key). Generate with: "
+                "python -c \"import secrets; print(secrets.token_urlsafe(32))\""
             )
         if problems:
             raise RuntimeError("Refusing to start: " + "; ".join(problems))

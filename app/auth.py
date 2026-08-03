@@ -2,10 +2,11 @@
 
 Three rules this module exists to enforce:
 
-1. **The plaintext key is never stored.** We keep an argon2id hash and a short
+1. **The plaintext key is never stored.** We keep a peppered HMAC and a short
    prefix. The prefix is what the dashboard shows (`sk_live_a1b2…`) so a user
    can tell their keys apart; the hash is what we verify against. A database
-   leak therefore does not hand anyone a working key.
+   leak therefore does not hand anyone a working key, and neither does database
+   *write* access — see `hash_key` for why that is the interesting case.
 2. **Entitlements are checked before credits.** A Starter customer who bought
    Human Design must get a 403 explaining what to upgrade, not a 402 saying they
    ran out of credits — those are different problems with different fixes.
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import calendar
 import hashlib
+import hmac
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -28,12 +30,13 @@ from datetime import datetime, timezone
 from typing import Any
 
 from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError
+from argon2.exceptions import InvalidHashError, VerificationError
 
 from app.config import get_settings
 from app.errors import ApiError
 from app.storage import SupabaseUnavailable, get_storage
 
+#: Kept only to read hashes minted before the HMAC scheme — see `verify_key_hash`.
 _hasher = PasswordHasher()
 
 #: Wildcard entitlement: every system.
@@ -174,11 +177,72 @@ def key_prefix(raw_key: str) -> str:
 def key_lookup_hash(raw_key: str) -> str:
     """Fast deterministic index for finding the record to verify against.
 
-    argon2id is deliberately slow, so it cannot also serve as a lookup key —
-    verifying against every row would take seconds. SHA-256 finds the candidate
-    row; argon2id then decides whether the key is genuine.
+    Unpeppered on purpose: this is the column the store is keyed by, and a
+    plain digest keeps it computable from the key alone. It reveals nothing —
+    inverting SHA-256 over 256 bits of `secrets.token_urlsafe` entropy is not a
+    thing anyone does. What it cannot do is *prove* the key is genuine to a
+    reader who already has the database, which is why `key_hash` is peppered.
     """
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+#: Marks a hash produced by `hash_key`. Hashes minted before this scheme start
+#: with `$argon2id$` and are still accepted — see `verify_key_hash`.
+_HMAC_PREFIX = "hmac-sha256$"
+_ARGON2_PREFIX = "$argon2id$"
+
+
+def _peppered(raw_key: str) -> str:
+    settings = get_settings()
+    return hmac.new(
+        settings.key_pepper.encode("utf-8"), raw_key.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def hash_key(raw_key: str) -> str:
+    """The value stored in `api_keys.key_hash`.
+
+    **Why this is not a password hash.** argon2id exists to make offline
+    guessing expensive, which matters when the secret is a human-chosen
+    password of maybe 30 bits. An API key here is `secrets.token_urlsafe(32)` —
+    256 bits, unguessable regardless of how cheap the hash is. Paying argon2id's
+    price bought nothing: measured at 46.9 ms and 64 MB *per request*, on a box
+    with one vCPU, it put a hard ~18 req/s ceiling on every endpoint including
+    `/health`, and made a cache hit cost 53 ms (§5e of the deferred register).
+
+    It also was not buying the property it looked like it was buying. The same
+    row carries `key_lookup`, an unpeppered SHA-256 of the same key, so a
+    database leak never depended on reversing the argon2id hash anyway.
+
+    What is actually worth defending against is a database *write*: someone who
+    can insert into `api_keys` could otherwise mint themselves a Business key by
+    choosing both columns. The HMAC pepper lives in the environment, not the
+    database, so they cannot. That defence costs 0.002 ms.
+    """
+    return f"{_HMAC_PREFIX}{_peppered(raw_key)}"
+
+
+def verify_key_hash(stored_hash: str, raw_key: str) -> bool:
+    """Constant-time check of a stored hash against a presented key.
+
+    Accepts both schemes. The argon2id branch is not dead code kept for
+    sentiment: hashes minted before the change are still in Supabase, and the
+    plaintext they were made from is gone, so they can never be rewritten into
+    the new format. They verify as they always did, at the old cost, and there
+    are no such keys in circulation today — the branch exists so that stopped
+    being something anyone has to verify before deploying.
+    """
+    if stored_hash.startswith(_HMAC_PREFIX):
+        return hmac.compare_digest(
+            stored_hash[len(_HMAC_PREFIX) :], _peppered(raw_key)
+        )
+    if stored_hash.startswith(_ARGON2_PREFIX):
+        try:
+            return bool(_hasher.verify(stored_hash, raw_key))
+        except (VerificationError, InvalidHashError):
+            return False
+    # Neither scheme: a corrupt or truncated row. Refuse rather than guess.
+    return False
 
 
 @dataclass
@@ -302,7 +366,7 @@ class KeyStore:
         record = ApiKeyRecord(
             key_id=secrets.token_hex(8),
             key_prefix=key_prefix(raw),
-            key_hash=_hasher.hash(raw),
+            key_hash=hash_key(raw),
             name=name,
             plan=plan,
             entitlements=list(
@@ -409,9 +473,7 @@ class KeyStore:
         record = self._by_lookup.get(key_lookup_hash(raw_key))
         if record is None or record.revoked_at is not None:
             return None
-        try:
-            _hasher.verify(record.key_hash, raw_key)
-        except VerifyMismatchError:
+        if not verify_key_hash(record.key_hash, raw_key):
             return None
         record.last_used_at = datetime.now(timezone.utc)
         # Before the caller reads `credits_remaining`: a customer whose period
@@ -482,11 +544,11 @@ class PersistentKeyStore(KeyStore):
     """`KeyStore` whose contents survive a restart, backed by Supabase.
 
     **Reads never touch the network.** Every key is loaded into memory once at
-    startup and verification stays exactly as fast as it was — a hash lookup and
-    one argon2id check. This matters more than it looks: `verify` sits in the
-    hot path of every single request, including MCP, and is called from
-    synchronous code. Reaching for Postgres there would put blocking I/O on the
-    event loop of a one-vCPU box.
+    startup and verification stays exactly as fast as it was — a dict lookup and
+    one HMAC. This matters more than it looks: `verify` sits in the hot path of
+    every single request, including MCP, and is called from synchronous code.
+    Reaching for Postgres there would put blocking I/O on the event loop of a
+    one-vCPU box.
 
     **Writes are deferred, and always in the customer's favour.** A credit
     charge lands in memory immediately and is written a few seconds later.
