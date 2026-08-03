@@ -144,6 +144,19 @@ def create_app() -> FastAPI:
         in the error envelope and in our logs, and nowhere else. Generated here
         so it exists before any handler can fail.
         """
+        # `https://host/mcp` and `https://host/mcp/` must behave identically.
+        #
+        # `Mount("/mcp")` does not match the path without a trailing slash, so
+        # the router answers 307 to `/mcp/`. That looks harmless and is not: a
+        # client following a redirect is entitled to drop the `Authorization`
+        # header, and enough of them do that the retry arrives anonymous and is
+        # refused — against a server whose credentials were perfectly correct.
+        # The URL a user pastes into a chat connector is the one without the
+        # slash, so it is the one that has to work.
+        if request.scope.get("path") == "/mcp":
+            request.scope["path"] = "/mcp/"
+            request.scope["raw_path"] = b"/mcp/"
+
         request.state.request_id = new_request_id()
         started = time.perf_counter()
         try:

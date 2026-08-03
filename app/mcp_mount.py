@@ -67,6 +67,45 @@ def _extract_bearer(headers: list[tuple[bytes, bytes]]) -> str | None:
     return None
 
 
+async def _unauthorized(send: Callable) -> None:
+    """401 pointing at the protected-resource metadata (RFC 9728).
+
+    The body is a JSON-RPC error rather than an empty response, because a client
+    that ignores the status code still has to be told something it can render —
+    and `initialize` is a JSON-RPC call, so a JSON-RPC answer is what it expects.
+    """
+    import json
+
+    from app.oauth_routes import unauthenticated_challenge
+
+    body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {
+                "code": -32001,
+                "message": (
+                    "Authentication required. Provide 'Authorization: Bearer "
+                    "sk_live_...' or sign in through the connector flow."
+                ),
+            },
+        }
+    ).encode("utf-8")
+
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"www-authenticate", unauthenticated_challenge().encode("latin-1")),
+                (b"content-length", str(len(body)).encode("latin-1")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
 class MountedMcp(NamedTuple):
     """The mountable ASGI app plus the server whose lifespan must be run.
 
@@ -109,6 +148,23 @@ def make_authenticated_mcp_app() -> MountedMcp:
         # first, Claude.ai the second, and the tools cannot tell them apart.
         token = _extract_bearer(scope.get("headers", []))
         record = resolve_bearer(token) if token else None
+
+        if record is None:
+            # **Refuse at the transport, not inside the tool.**
+            #
+            # Letting an unauthenticated `initialize` through looked harmless —
+            # every tool checks the key anyway and answers with a readable
+            # error. It is not: RFC 9728 says a client discovers the login flow
+            # from a 401 carrying `WWW-Authenticate`, and a chat connector that
+            # never sees one has no reason to ask the user to sign in. It adds
+            # the server, reports success, and then fails on every single call.
+            #
+            # Found by pointing a real Claude.ai connector at this: the OAuth
+            # implementation was complete and correct, and unreachable, because
+            # nothing ever told the client it was there.
+            await _unauthorized(send)
+            return
+
         reset_token = _current_key.set(record)
         # One id per HTTP request, so several tool calls carried on the same
         # streamable-HTTP request share it — the same relationship a REST client
