@@ -10,24 +10,32 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Proprietary" }
 
+# Pinned to the stack this code actually runs on, verified by installing from
+# scratch. `mcp` 2.x moved the server class to `mcp.server.MCPServer` and needs
+# starlette 1.x, which in turn needs fastapi >= 0.141 — which is exactly why
+# this service cannot share an environment with the report backend (starlette
+# 0.38). Loosening the fastapi/mcp pins re-couples them; don't.
 dependencies = [
     "eldermind-core",
-    "fastapi==0.115.0",
-    "uvicorn[standard]==0.30.0",
-    "pydantic==2.9.0",
-    "pydantic-settings==2.5.2",
-    "redis==8.0.1",
-    "argon2-cffi==23.1.0",
+    "fastapi==0.141.1",
+    "uvicorn[standard]==0.52.1",
+    "pydantic==2.13.4",
+    "pydantic-settings==2.14.2",
+    "redis==8.1.0",
+    "argon2-cffi==25.1.0",
     "httpx==0.28.1",
 ]
 
 [project.optional-dependencies]
+# pytest-asyncio < 1.0 caps pytest at < 9, so the previous pair
+# (pytest 9.1.1 + pytest-asyncio 0.24.0) was unresolvable and no environment
+# could ever have been built from this file.
 dev = [
     "pytest==9.1.1",
-    "pytest-asyncio==0.24.0",
+    "pytest-asyncio==1.4.0",
 ]
 mcp = [
-    "mcp==1.2.0",
+    "mcp==2.0.0",
 ]
 
 [tool.setuptools.packages.find]
