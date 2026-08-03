@@ -14,7 +14,7 @@ from fastapi import APIRouter, Request
 
 from eldermind_core.profile import ALL_SYSTEMS, credits_for
 
-from app.auth import assert_entitled, assert_has_credits
+from app.auth import assert_detail_allowed, assert_entitled, assert_has_credits
 from app.dependencies import ApiKey, meter
 from app.schemas import ErrorResponse, ProfileRequest, SystemRequest
 from app.service import compute, compute_single
@@ -102,6 +102,7 @@ def _register(path: str, key: str, name: str, description: str) -> None:
     ) -> dict[str, Any]:
         credits = credits_for([key])
         assert_entitled(api_key, [key])
+        assert_detail_allowed(api_key, body.detail)
         assert_has_credits(api_key, credits)
 
         started = time.perf_counter()
@@ -149,6 +150,7 @@ async def complete_profile(
     systems = list(body.systems)
     credits = credits_for(systems)
     assert_entitled(api_key, systems)
+    assert_detail_allowed(api_key, body.detail)
     assert_has_credits(api_key, credits)
 
     started = time.perf_counter()

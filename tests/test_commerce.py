@@ -125,6 +125,74 @@ def test_bundle_is_blocked_when_any_system_is_unentitled(
     assert len(response.json()["error"]["systems"]) == 7
 
 
+# --- Payload depth ---------------------------------------------------------
+#
+# The free tier is bounded by depth and volume rather than by which systems it
+# reaches: all eight stay open because that breadth is the reason developers
+# try this API at all. What it must not hand out for nothing is the bulk
+# historical export — the 100-year Dasha timeline, the Da Yun luck pillars.
+
+
+def test_free_plan_can_still_read_every_system_at_standard_depth(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    """The breadth promise has to survive the depth gate, or the gate is wrong."""
+    raw, _ = store.create(plan="free")
+    headers = {"Authorization": f"Bearer {raw}"}
+
+    for path in ("/v1/vedic/chart", "/v1/human-design/chart", "/v1/bazi/chart"):
+        response = anonymous_client.post(
+            path, json={"subject": SUBJECT, "detail": "standard"}, headers=headers
+        )
+        assert response.status_code == 200, f"{path}: {response.text}"
+
+
+def test_free_plan_is_refused_full_detail(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    raw, _ = store.create(plan="free")
+    response = anonymous_client.post(
+        "/v1/vedic/chart",
+        json={"subject": SUBJECT, "detail": "full"},
+        headers={"Authorization": f"Bearer {raw}"},
+    )
+
+    assert response.status_code == 403
+    error = response.json()["error"]
+    assert error["code"] == "DETAIL_NOT_ENTITLED"
+    assert error["detail_max"] == "standard"
+    assert "upgrade_url" in error, "a 403 without a way forward is a dead end"
+
+
+def test_refused_detail_costs_nothing(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    """Same rule as every other rejection: we did not compute, so we do not charge."""
+    raw, record = store.create(plan="free")
+    before = record.credits_remaining
+
+    anonymous_client.post(
+        "/v1/profile/complete",
+        json={"subject": SUBJECT, "detail": "full"},
+        headers={"Authorization": f"Bearer {raw}"},
+    )
+
+    assert record.credits_remaining == before
+
+
+def test_paid_plan_still_gets_full_detail(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    raw, _ = store.create(plan="all_access")
+    response = anonymous_client.post(
+        "/v1/vedic/chart",
+        json={"subject": SUBJECT, "detail": "full"},
+        headers={"Authorization": f"Bearer {raw}"},
+    )
+
+    assert response.status_code == 200, response.text
+
+
 # --- Credits ---------------------------------------------------------------
 
 

@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from app.auth import UsageEvent, get_store
+from app.auth import PLANS, UsageEvent, get_store
 from app.config import get_settings
 from app.main import create_app
 
@@ -358,8 +358,13 @@ def test_granting_credits_raises_the_limit_and_keeps_the_history(
 ) -> None:
     """What a customer consumed is a fact; editing it away would destroy the
     only record of it."""
+    # Derived from PLANS, not written out: the free allowance is a price-list
+    # decision that has already changed once, and what this test is actually
+    # about is that a grant adds to the limit while leaving `credits_used`
+    # alone. Hard-coding the allowance made it fail for the wrong reason.
+    free_allowance = PLANS["free"]["credits"]
     _, record = get_store().create(name="k", plan="free")
-    record.credits_used = 250
+    record.credits_used = free_allowance  # the whole allowance already spent
 
     body = admin_client.patch(
         f"/admin/console/keys/{record.key_id}",
@@ -367,8 +372,8 @@ def test_granting_credits_raises_the_limit_and_keeps_the_history(
         headers=ADMIN,
     ).json()
 
-    assert body["key"]["credits_limit"] == 750
-    assert body["key"]["credits_used"] == 250
+    assert body["key"]["credits_limit"] == free_allowance + 500
+    assert body["key"]["credits_used"] == free_allowance
     assert body["key"]["credits_remaining"] == 500
 
 

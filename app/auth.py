@@ -43,12 +43,52 @@ ALL_ENTITLEMENTS = "*"
 #: no database — the authoritative history lives in `usage_events`.
 _USAGE_MEMORY_LIMIT = 1_000
 
-#: Plan -> (monthly credits, requests per minute, entitlements). Mirrors §5.3.
+#: Payload depths, shallowest first. Mirrors `eldermind_core.detail.DETAIL_LEVELS`
+#: and `app.schemas.DetailLevel`; the order is what makes "at most" comparable.
+DETAIL_ORDER: tuple[str, ...] = ("summary", "standard", "full")
+
+#: Plan -> (monthly credits, requests per minute, entitlements, deepest payload).
+#: Mirrors §5.3.
+#:
+#: `free` keeps the wildcard on purpose. All eight systems is the thing that
+#: distinguishes this API — competitors sell one system, or nothing until you
+#: pay — and closing the reason people arrive would cost more in evaluations
+#: than it saves in credits. The free tier is bounded by *depth* and *volume*
+#: instead: `max_detail` stops at "standard", so a free key can verify every
+#: chart it likes but cannot export the whole 100-year Dasha timeline or the
+#: Da Yun luck pillars in bulk.
+#:
+#: 100, not 250: a natal chart never changes, so a client computes it once and
+#: caches it forever. Free credits therefore accumulate into a permanent user
+#: base rather than being consumed — 250 was enough to run a small product on
+#: and never pay. 100 still covers building and debugging an integration, which
+#: is what the tier is for. The gates that actually stop production use are the
+#: 10 rpm limit and the non-commercial clause, not this number.
 PLANS: dict[str, dict[str, Any]] = {
-    "free": {"credits": 250, "rate_limit_rpm": 10, "entitlements": [ALL_ENTITLEMENTS]},
-    "starter": {"credits": 5_000, "rate_limit_rpm": 60, "entitlements": []},
-    "all_access": {"credits": 25_000, "rate_limit_rpm": 300, "entitlements": [ALL_ENTITLEMENTS]},
-    "business": {"credits": 150_000, "rate_limit_rpm": 1_200, "entitlements": [ALL_ENTITLEMENTS]},
+    "free": {
+        "credits": 100,
+        "rate_limit_rpm": 10,
+        "entitlements": [ALL_ENTITLEMENTS],
+        "max_detail": "standard",
+    },
+    "starter": {
+        "credits": 5_000,
+        "rate_limit_rpm": 60,
+        "entitlements": [],
+        "max_detail": "full",
+    },
+    "all_access": {
+        "credits": 25_000,
+        "rate_limit_rpm": 300,
+        "entitlements": [ALL_ENTITLEMENTS],
+        "max_detail": "full",
+    },
+    "business": {
+        "credits": 150_000,
+        "rate_limit_rpm": 1_200,
+        "entitlements": [ALL_ENTITLEMENTS],
+        "max_detail": "full",
+    },
 }
 
 
@@ -682,6 +722,37 @@ def assert_entitled(record: ApiKeyRecord, systems: list[str]) -> None:
             f"Your {record.plan} plan does not include: {', '.join(sorted(missing))}.",
             extra={"upgrade_url": "https://eldermind.io/api/pricing", "systems": missing},
         )
+
+
+def assert_detail_allowed(record: ApiKeyRecord, detail: str) -> None:
+    """Refuse a payload deeper than the plan sells.
+
+    Read from `PLANS` by plan name rather than stored on the key, unlike
+    `credits_limit` and `rate_limit_rpm`. Those are an allowance the key was
+    granted and must survive a change to the price list; this is a policy, and a
+    policy should apply the moment it changes — including to keys minted before
+    it existed. It also means no column, no migration and no back-fill.
+
+    Only an explicit `detail="full"` can fail here. REST defaults to "standard"
+    and MCP to "summary", so nothing a client does by accident hits this.
+    """
+    ceiling = PLANS.get(record.plan, PLANS["free"]).get("max_detail", "full")
+    if DETAIL_ORDER.index(detail) <= DETAIL_ORDER.index(ceiling):
+        return
+    raise ApiError(
+        "DETAIL_NOT_ENTITLED",
+        (
+            f"detail={detail!r} is not included in the {record.plan} plan, which "
+            f"goes up to {ceiling!r}. Retry with detail={ceiling!r} — it carries "
+            f"every conclusion, only without the full historical tables. Do not "
+            f"present this as a calculation failure; the chart itself is available."
+        ),
+        extra={
+            "upgrade_url": "https://eldermind.io/api/pricing",
+            "detail_requested": detail,
+            "detail_max": ceiling,
+        },
+    )
 
 
 def assert_has_credits(record: ApiKeyRecord, credits: int) -> None:

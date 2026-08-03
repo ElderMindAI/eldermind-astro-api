@@ -40,7 +40,12 @@ from eldermind_core.core.errors import EldermindCoreError
 from eldermind_core.knowledge import AVAILABLE, load as load_knowledge
 from eldermind_core.profile import ALL_SYSTEMS, credits_for
 
-from app.auth import ApiKeyRecord, assert_entitled, assert_has_credits
+from app.auth import (
+    ApiKeyRecord,
+    assert_detail_allowed,
+    assert_entitled,
+    assert_has_credits,
+)
 from app.concurrency import run_calculation
 from app.dependencies import new_request_id, record_call
 from app.errors import ApiError
@@ -162,10 +167,19 @@ def build_mcp_server(api_key_resolver, request_id_resolver=new_request_id) -> MC
 
         return decorator
 
-    async def _guard(systems: list[str]) -> tuple[ApiKeyRecord, int]:
+    async def _guard(
+        systems: list[str], detail: str | None = None
+    ) -> tuple[ApiKeyRecord, int]:
+        """The same checks the REST routers run, in the same order.
+
+        `detail` is optional because two tools here compute nothing —
+        `get_usage` and `lookup_knowledge` have no payload depth to gate.
+        """
         record: ApiKeyRecord = api_key_resolver()
         credits = credits_for(systems)
         assert_entitled(record, systems)
+        if detail is not None:
+            assert_detail_allowed(record, detail)
         assert_has_credits(record, credits)
         return record, credits
 
@@ -203,7 +217,7 @@ def build_mcp_server(api_key_resolver, request_id_resolver=new_request_id) -> MC
         system: str, subject: SubjectModel, detail: str, tool_name: str
     ) -> str:
         started = time.perf_counter()
-        record, credits = await _guard([system])
+        record, credits = await _guard([system], detail)
         payload = await compute_single(subject, system, detail)
         _meter(
             record,
@@ -393,7 +407,7 @@ def build_mcp_server(api_key_resolver, request_id_resolver=new_request_id) -> MC
         )
         started = time.perf_counter()
         requested = list(systems) if systems else list(ALL_SYSTEMS)
-        record, credits = await _guard(requested)
+        record, credits = await _guard(requested, detail)
         payload = await compute_bundle(subject, requested, detail)
         _meter(
             record,
