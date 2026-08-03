@@ -75,6 +75,24 @@ def add_month(moment: datetime) -> datetime:
     )
 
 
+#: Languages the customer-facing emails exist in. Anything else falls back to
+#: Polish rather than being stored as-is: a locale we cannot write in would sit
+#: in the database looking supported until somebody hit their credit limit and
+#: got nothing.
+SUPPORTED_LOCALES = ("pl", "en")
+
+
+def normalise_locale(value: str | None) -> str:
+    """Reduce whatever arrived to a language we can actually write in.
+
+    Accepts `en-GB` and `EN` as `en`, because the dashboard's locale segment and
+    a browser's `Accept-Language` do not agree on shape and neither is worth
+    trusting to be tidy.
+    """
+    candidate = (value or "").strip().lower().replace("_", "-").split("-")[0]
+    return candidate if candidate in SUPPORTED_LOCALES else "pl"
+
+
 def generate_key(environment: str = "live") -> str:
     """Mint a new key. Shown to the user exactly once, then only its hash lives on."""
     return f"sk_{environment}_{secrets.token_urlsafe(32)}"
@@ -111,6 +129,16 @@ class ApiKeyRecord:
     #: Owning Supabase Auth account. None for keys minted by the operator
     #: console before they are handed to anyone (§6.5).
     user_id: str | None = None
+    #: Which language to write to this customer in. Set from the dashboard that
+    #: minted the key, or carried through the checkout for a key minted by a
+    #: payment. Defaults to Polish rather than English because that is where the
+    #: customers are today, and a wrong default is better as the common case.
+    #:
+    #: Lives on the key, not the account, because the key is the only thing this
+    #: service knows about a person — there is no user table here, and asking
+    #: Supabase on every notification would put a network call in a path that
+    #: must never slow a request down.
+    locale: str = "pl"
     #: The credit window: when the current allowance started and when it ends.
     #:
     #: **Always a month long, whatever the billing cycle.** §5.3 sells credits
@@ -198,6 +226,7 @@ class KeyStore:
         entitlements: list[str] | None = None,
         raw_key: str | None = None,
         user_id: str | None = None,
+        locale: str = "pl",
     ) -> tuple[str, ApiKeyRecord]:
         """Return (plaintext key, record). The plaintext is never stored."""
         settings = PLANS.get(plan, PLANS["free"])
@@ -214,6 +243,7 @@ class KeyStore:
             credits_limit=settings["credits"],
             rate_limit_rpm=settings["rate_limit_rpm"],
             user_id=user_id,
+            locale=normalise_locale(locale),
         )
         self._by_lookup[key_lookup_hash(raw)] = record
         return raw, record
@@ -432,6 +462,7 @@ class PersistentKeyStore(KeyStore):
                 revoked_at=_parse_ts(row.get("revoked_at")),
                 last_used_at=_parse_ts(row.get("last_used_at")),
                 user_id=row.get("user_id"),
+                locale=normalise_locale(row.get("locale")),
                 period_start=_parse_ts(row.get("period_start")),
                 period_end=_parse_ts(row.get("period_end")),
                 usage_alerts_sent=[int(p) for p in (row.get("usage_alerts_sent") or [])],
@@ -448,6 +479,7 @@ class PersistentKeyStore(KeyStore):
         plan: str = "free",
         entitlements: list[str] | None = None,
         user_id: str | None = None,
+        locale: str = "pl",
     ) -> tuple[str, ApiKeyRecord]:
         """Mint a key and write it before returning it.
 
@@ -456,7 +488,11 @@ class PersistentKeyStore(KeyStore):
         the thing they just copied out of a one-time reveal screen.
         """
         raw, record = self.create(
-            name=name, plan=plan, entitlements=entitlements, user_id=user_id
+            name=name,
+            plan=plan,
+            entitlements=entitlements,
+            user_id=user_id,
+            locale=locale,
         )
         storage = get_storage()
         if storage is None:
@@ -600,6 +636,7 @@ def _row_for(record: ApiKeyRecord, key_lookup: str) -> dict[str, Any]:
         "credits_limit": record.credits_limit,
         "credits_used": record.credits_used,
         "rate_limit_rpm": record.rate_limit_rpm,
+        "locale": record.locale,
         "period_start": _iso(record.period_start),
         "period_end": _iso(record.period_end),
         "usage_alerts_sent": record.usage_alerts_sent,

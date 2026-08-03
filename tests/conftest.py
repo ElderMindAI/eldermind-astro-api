@@ -7,13 +7,15 @@ allowed to hit Nominatim from CI.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 from fastapi.testclient import TestClient
 
 from app.auth import get_store, reset_store
 from app.cache import reset_cache
 from app.concurrency import reset_semaphore
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.main import create_app
 from app.oauth import reset_provider
 from app.subscriptions import reset_subscription_store
@@ -39,7 +41,18 @@ SUBJECT = {
 
 
 @pytest.fixture(autouse=True)
-def _clean_state():
+def _clean_state(monkeypatch):
+    # Run against an empty configuration, never a developer's file. `Settings`
+    # reads `.env.local`, which on a machine that also runs the service locally
+    # holds real Supabase and Resend credentials — picking those up turns the
+    # whole suite into an integration test against production data, minting keys
+    # in the live table and failing on a network hiccup. The suite passed
+    # without this only because nobody had created that file yet, and depending
+    # on the absence of a file is luck, not isolation.
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    for name in [key for key in os.environ if key.startswith("ELDERMIND_")]:
+        monkeypatch.delenv(name, raising=False)
+
     get_settings.cache_clear()
     reset_cache()
     reset_semaphore()

@@ -75,6 +75,44 @@ def test_thresholds_are_tracked_even_without_resend(store, monkeypatch):
     assert record.usage_alerts_sent == [80]
 
 
+def test_the_email_is_written_in_the_key_owners_language(store):
+    """A key minted from `/en/dashboard` must not get a Polish email.
+
+    The language lives on the key because this service has no user table — it
+    knows a key and nothing else about the person holding it.
+    """
+    from app.notifications import _compose
+
+    _, polish = store.create(name="pl", plan="all_access", user_id=USER, locale="pl")
+    _, english = store.create(name="en", plan="all_access", user_id=USER, locale="en")
+
+    assert "Wyczerpałeś" in _compose(polish, 100)[0]
+    assert "credits are used up" in _compose(english, 100)[0]
+    assert "You have used 80%" in _compose(english, 80)[0]
+
+
+def test_the_email_links_to_the_dashboard_in_that_language(store, monkeypatch):
+    """Answering "you have run out" with a page in the wrong language would
+    undo the point of translating the message at all."""
+    from app.notifications import _compose
+
+    monkeypatch.setenv("ELDERMIND_DASHBOARD_URL", "https://eldermind.io/pl/dashboard")
+    get_settings.cache_clear()
+    _, english = store.create(name="en", plan="all_access", user_id=USER, locale="en")
+
+    assert "/en/dashboard" in _compose(english, 80)[2]
+
+
+def test_an_unknown_locale_falls_back_rather_than_being_stored(store):
+    """`de` is not a language we can write in. Storing it would leave the key
+    looking supported until somebody hit their limit and got nothing."""
+    _, record = store.create(name="de", plan="free", user_id=USER, locale="de-DE")
+    assert record.locale == "pl"
+
+    _, british = store.create(name="gb", plan="free", user_id=USER, locale="en-GB")
+    assert british.locale == "en"
+
+
 def test_charging_through_the_api_marks_the_threshold(client, store):
     """The check lives in `record_call`, so it fires for REST and MCP alike
     rather than being wired into individual endpoints."""

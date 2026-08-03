@@ -35,6 +35,7 @@ from app.auth import (
     PersistentKeyStore,
     add_month,
     get_store,
+    normalise_locale,
 )
 from app.config import get_settings
 from app.storage import get_storage
@@ -442,6 +443,7 @@ async def apply_subscription_event(
     ends_at: datetime | None = None,
     amount_cents: int | None = None,
     currency: str | None = None,
+    locale: str | None = None,
 ) -> dict[str, Any]:
     """Turn one webhook delivery into the plan on somebody's API key.
 
@@ -501,6 +503,7 @@ async def apply_subscription_event(
             ends_at=ends_at,
             amount_cents=amount_cents,
             currency=currency,
+            locale=locale,
         )
     except Exception:
         await store.forget_event(event_key)
@@ -521,6 +524,7 @@ async def _apply(
     ends_at: datetime | None,
     amount_cents: int | None,
     currency: str | None,
+    locale: str | None,
 ) -> dict[str, Any]:
     existing = store.get(subscription_id)
 
@@ -587,9 +591,17 @@ async def _apply(
     key_store = get_store()
     key = _key_for(key_store, record)
     if key is None and record.user_id and target_plan != "free":
-        key = await _mint_key_for(key_store, record.user_id)
+        key = await _mint_key_for(key_store, record.user_id, locale)
     if key is not None:
         record.key_id = key.key_id
+        # The checkout carries the language the customer was reading the
+        # dashboard in when they paid. Trusted over whatever the key was minted
+        # with, because it is the more recent statement of the same preference.
+        if locale:
+            resolved = normalise_locale(locale)
+            if key.locale != resolved:
+                key.locale = resolved
+                key_store.mark_dirty(key)
 
     await store.save(record)
 
@@ -661,7 +673,9 @@ def _key_for(store: KeyStore, record: SubscriptionRecord) -> ApiKeyRecord | None
     return None
 
 
-async def _mint_key_for(store: KeyStore, user_id: str) -> ApiKeyRecord | None:
+async def _mint_key_for(
+    store: KeyStore, user_id: str, locale: str | None = None
+) -> ApiKeyRecord | None:
     """Give a paying customer a key if they have not made one yet.
 
     The plaintext is discarded here on purpose: it is shown exactly once, on the
@@ -669,12 +683,15 @@ async def _mint_key_for(store: KeyStore, user_id: str) -> ApiKeyRecord | None:
     in their dashboard the same way they would have if they had clicked the
     button — the point is only that the plan has something to attach to.
     """
+    language = normalise_locale(locale)
     if not isinstance(store, PersistentKeyStore):
-        _, record = store.create(name="subscription", plan="free", user_id=user_id)
+        _, record = store.create(
+            name="subscription", plan="free", user_id=user_id, locale=language
+        )
         return record
     try:
         _, record = await store.create_persistent(
-            name="subscription", plan="free", user_id=user_id
+            name="subscription", plan="free", user_id=user_id, locale=language
         )
         return record
     except Exception as exc:

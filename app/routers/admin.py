@@ -94,6 +94,7 @@ def _public(record: ApiKeyRecord) -> dict[str, Any]:
         "credits_used": record.credits_used,
         "credits_remaining": record.credits_remaining,
         "rate_limit_rpm": record.rate_limit_rpm,
+        "locale": record.locale,
         # The monthly credit window. Distinct from the billing period, which
         # lives on the subscription: an annual customer is billed once a year
         # and still gets credits every month (§5.6, see `ApiKeyRecord`).
@@ -116,6 +117,10 @@ async def create_key(
     user_id: Annotated[str, Body(embed=True)],
     name: Annotated[str, Body(embed=True)] = "default",
     plan: Annotated[str, Body(embed=True)] = "free",
+    # Which language to write to this customer in. Comes from the `[locale]`
+    # segment of the dashboard that minted the key — the one place that knows
+    # what language the customer chose to read the panel in.
+    locale: Annotated[str, Body(embed=True)] = "pl",
 ) -> dict[str, Any]:
     """Mint a key and return the plaintext — the only time it ever exists.
 
@@ -137,7 +142,9 @@ async def create_key(
             "working at the next restart.",
         )
 
-    raw, record = await store.create_persistent(name=name, plan=plan, user_id=user_id)
+    raw, record = await store.create_persistent(
+        name=name, plan=plan, user_id=user_id, locale=locale
+    )
     return {"key": raw, **_public(record)}
 
 
@@ -700,6 +707,7 @@ async def console_create_key(
     plan: Annotated[str, Body(embed=True)] = "free",
     user_id: Annotated[str | None, Body(embed=True)] = None,
     entitlements: Annotated[list[str] | None, Body(embed=True)] = None,
+    locale: Annotated[str, Body(embed=True)] = "pl",
 ) -> dict[str, Any]:
     """Like `POST /admin/keys`, but the account is optional.
 
@@ -724,7 +732,11 @@ async def console_create_key(
         )
 
     raw, record = await store.create_persistent(
-        name=name, plan=plan, user_id=user_id, entitlements=entitlements
+        name=name,
+        plan=plan,
+        user_id=user_id,
+        entitlements=entitlements,
+        locale=locale,
     )
     logger.info("Operator wydal klucz %s (%s, plan %s)", record.key_id, name, plan)
     return {"key": raw, **_public(record)}
@@ -903,6 +915,9 @@ async def console_apply_subscription(
     ends_at: Annotated[str | None, Body(embed=True)] = None,
     amount_cents: Annotated[int | None, Body(embed=True)] = None,
     currency: Annotated[str | None, Body(embed=True)] = None,
+    # Carried through `checkout_data.custom` from the dashboard, so a key minted
+    # by a payment is written to in the language its owner was reading.
+    locale: Annotated[str | None, Body(embed=True)] = None,
 ) -> dict[str, Any]:
     """The one call the subscriptions webhook makes. Idempotent by `event_key`.
 
@@ -939,6 +954,7 @@ async def console_apply_subscription(
         ends_at=parse_timestamp(ends_at),
         amount_cents=amount_cents,
         currency=currency,
+        locale=locale,
     )
 
     key_id = outcome.get("key_id")

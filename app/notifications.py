@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+from typing import Any
 
 import httpx
 
@@ -203,59 +205,133 @@ async def _supabase_email(user_id: str) -> str | None:
         return None
 
 
+#: Copy for both thresholds in both languages.
+#:
+#: Held here as data rather than in `messages/*.json` because those belong to
+#: Next.js and this service cannot read them — and shipping the API a copy of a
+#: file it does not own is how two versions of the same sentence start to
+#: disagree. Four short strings are cheaper to keep honest than a build step.
+#:
+#: The two thresholds say different things on purpose. At 80% the useful action
+#: is "decide now, before it stops". At 100% a request has already failed and
+#: the only thing that helps is saying plainly when the allowance comes back.
+_COPY: dict[str, dict[str, Any]] = {
+    "pl": {
+        "date_format": "%d.%m.%Y",
+        "soon": "wkrótce",
+        "footer": (
+            "Eldermind Astro API · ten mail wysyłamy raz na okres rozliczeniowy "
+            "dla każdego progu."
+        ),
+        80: {
+            "subject": "Zużyłeś {threshold}% kredytów Eldermind API",
+            "lead": (
+                "Klucz <strong>{prefix}…</strong> zużył {used} z {limit} kredytów. "
+                "Przy obecnym tempie limit skończy się przed {renews}, a wtedy "
+                "wywołania zaczną wracać z błędem."
+            ),
+            "action": "Zobacz zużycie i plany",
+        },
+        100: {
+            "subject": "Wyczerpałeś kredyty Eldermind API",
+            "lead": (
+                "Klucz <strong>{prefix}…</strong> zużył cały limit {limit} kredytów "
+                "na ten okres. Kolejne wywołania będą odrzucane z błędem "
+                "<code>INSUFFICIENT_CREDITS</code>, dopóki limit się nie odnowi — "
+                "czyli do {renews}."
+            ),
+            "action": "Podnieś plan, żeby wrócić do pracy od razu",
+        },
+    },
+    "en": {
+        "date_format": "%d %b %Y",
+        "soon": "soon",
+        "footer": (
+            "Eldermind Astro API · we send this once per billing period for each "
+            "threshold."
+        ),
+        80: {
+            "subject": "You have used {threshold}% of your Eldermind API credits",
+            "lead": (
+                "Key <strong>{prefix}…</strong> has used {used} of {limit} credits. "
+                "At the current rate the allowance runs out before {renews}, and "
+                "calls will start coming back as errors."
+            ),
+            "action": "See your usage and plans",
+        },
+        100: {
+            "subject": "Your Eldermind API credits are used up",
+            "lead": (
+                "Key <strong>{prefix}…</strong> has used its entire allowance of "
+                "{limit} credits for this period. Further calls will be refused "
+                "with <code>INSUFFICIENT_CREDITS</code> until the allowance "
+                "renews on {renews}."
+            ),
+            "action": "Upgrade to carry on right away",
+        },
+    },
+}
+
+
 def _compose(record: ApiKeyRecord, threshold: int) -> tuple[str, str, str]:
-    """The message, in Polish, matching the tone of the frontend's emails.
-
-    Two different messages, because they ask for two different things. At 80%
-    the useful action is "decide now, before it stops"; at 100% the request has
-    already failed and the only thing that helps is saying plainly when the
-    allowance comes back.
-    """
+    """The message, in the language this key's owner reads."""
     settings = get_settings()
-    dashboard = settings.dashboard_url
-    renews = (
-        record.period_end.strftime("%d.%m.%Y") if record.period_end else "wkrotce"
-    )
-    used = f"{record.credits_used:,}".replace(",", " ")
-    limit = f"{record.credits_limit:,}".replace(",", " ")
+    language = _COPY.get(record.locale, _COPY["pl"])
+    copy = language[100 if threshold >= 100 else 80]
 
-    if threshold >= 100:
-        subject = "Wyczerpałeś kredyty Eldermind API"
-        lead = (
-            f"Klucz <strong>{record.key_prefix}…</strong> zużył cały limit "
-            f"{limit} kredytów na ten okres. Kolejne wywołania będą odrzucane "
-            f"z błędem <code>INSUFFICIENT_CREDITS</code>, dopóki limit się nie "
-            f"odnowi — czyli do {renews}."
-        )
-        action = "Podnieś plan, żeby wrócić do pracy od razu"
-    else:
-        subject = f"Zużyłeś {threshold}% kredytów Eldermind API"
-        lead = (
-            f"Klucz <strong>{record.key_prefix}…</strong> zużył {used} z {limit} "
-            f"kredytów. Przy obecnym tempie limit skończy się przed {renews}, "
-            f"a wtedy wywołania zaczną wracać z błędem."
-        )
-        action = "Zobacz zużycie i plany"
+    dashboard = _dashboard_url(settings.dashboard_url, record.locale)
+    renews = (
+        record.period_end.strftime(language["date_format"])
+        if record.period_end
+        else language["soon"]
+    )
+    # Non-breaking thin space as the thousands separator: a plain space wraps,
+    # and "25\n000 credits" in a narrow email client reads as two numbers.
+    used = f"{record.credits_used:,}".replace(",", " ")
+    limit = f"{record.credits_limit:,}".replace(",", " ")
+
+    subject = copy["subject"].format(threshold=threshold)
+    lead = copy["lead"].format(
+        prefix=record.key_prefix, used=used, limit=limit, renews=renews
+    )
+    action = copy["action"]
 
     html = (
         f'<div style="font-family:system-ui,-apple-system,sans-serif;'
         f'max-width:520px;line-height:1.6;color:#2b2622">'
-        f"<h1 style=\"font-size:20px;margin:0 0 16px\">{subject}</h1>"
+        f'<h1 style="font-size:20px;margin:0 0 16px">{subject}</h1>'
         f"<p>{lead}</p>"
         f'<p style="margin:24px 0">'
         f'<a href="{dashboard}" style="background:#2b2622;color:#f6f1e7;'
         f'padding:12px 20px;border-radius:8px;text-decoration:none">{action}</a>'
         f"</p>"
-        f'<p style="font-size:13px;color:#6b625a">Eldermind Astro API · '
-        f"ten mail wysyłamy raz na okres rozliczeniowy dla każdego progu.</p>"
+        f'<p style="font-size:13px;color:#6b625a">{language["footer"]}</p>'
         f"</div>"
     )
 
     text = (
         f"{subject}\n\n"
-        f"Klucz {record.key_prefix}… zużył {used} z {limit} kredytów "
-        f"na okres kończący się {renews}.\n\n"
+        f"{_strip_tags(lead)}\n\n"
         f"{action}: {dashboard}\n"
     )
 
     return subject, html, text
+
+
+def _dashboard_url(configured: str, locale: str) -> str:
+    """Point the link at the customer's own language.
+
+    The dashboard lives under `/[locale]/dashboard`, so sending an English
+    reader to `/pl/dashboard` would answer "you have run out of credits" with a
+    page in a language they did not choose.
+    """
+    for supported in ("pl", "en"):
+        marker = f"/{supported}/"
+        if marker in configured:
+            return configured.replace(marker, f"/{locale}/", 1)
+    return configured
+
+
+def _strip_tags(markup: str) -> str:
+    """The plain-text part of the same sentence, without a markup dependency."""
+    return re.sub(r"<[^>]+>", "", markup)
