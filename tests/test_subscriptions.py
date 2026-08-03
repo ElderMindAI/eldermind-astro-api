@@ -293,6 +293,35 @@ async def test_unknown_variant_changes_nothing(configured):
     assert key.plan == "free"
 
 
+async def test_a_failed_mint_raises_instead_of_claiming_the_account_is_unknown(
+    configured, monkeypatch
+):
+    """The bug the first live run found.
+
+    Minting swallowed its exceptions and returned None, which the caller read as
+    "we do not know whose payment this is". The webhook then answered HTTP 200
+    with `unmatched_account`, so LemonSqueezy never retried — a customer who had
+    just paid would sit on the free tier, and the log would blame a missing
+    `user_id` that was present all along.
+
+    Two properties are asserted here because both were wrong: the failure must
+    surface, and the event claim must be released so the retry can be honoured.
+    """
+    import app.subscriptions as subscriptions
+
+    async def exploding_mint(*args, **kwargs):
+        raise RuntimeError("baza odrzucila wstawke")
+
+    monkeypatch.setattr(subscriptions, "_mint_key_for", exploding_mint)
+
+    with pytest.raises(RuntimeError):
+        await apply_subscription_event(**event("subscription_created"))
+
+    # The claim was dropped, so the retry gets a fair go rather than being
+    # dismissed as a duplicate of a delivery that achieved nothing.
+    assert not get_subscription_store().seen("evt-subscription_created")
+
+
 async def test_unmatched_account_is_recorded_but_not_applied(configured):
     """No `user_id` means we cannot know whose plan this is. The payment is
     recorded so the operator can see it; nothing is granted on a guess."""

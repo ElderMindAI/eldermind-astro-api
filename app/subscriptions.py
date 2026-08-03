@@ -606,6 +606,10 @@ async def _apply(
     await store.save(record)
 
     if key is None:
+        # Reached only when there is genuinely no account to attach this to —
+        # no `user_id` in the checkout and no earlier event that carried one.
+        # A failure to *create* a key does not land here: it raises, so the
+        # webhook returns 500 and LemonSqueezy retries (see `_mint_key_for`).
         logger.warning(
             "Subskrypcja %s (%s, plan %s) nie ma konta ani klucza, do ktorego "
             "moglbym ja przypisac. Wiersz zapisany, plan NIE zmieniony.",
@@ -682,6 +686,14 @@ async def _mint_key_for(
     screen that mints it, and this is not that screen. The customer sees the key
     in their dashboard the same way they would have if they had clicked the
     button — the point is only that the plan has something to attach to.
+
+    **Failures propagate.** This swallowed them once, and the live run showed
+    what that costs: a database rejecting the insert came back to the webhook as
+    `unmatched_account` — a claim that we did not know whose payment this was,
+    when the account had matched perfectly — with HTTP 200 attached, so
+    LemonSqueezy never retried. A customer who paid would have been left on the
+    free tier, and the log would have pointed at the wrong problem. Raising
+    instead releases the event claim upstream and lets the retry do its job.
     """
     language = normalise_locale(locale)
     if not isinstance(store, PersistentKeyStore):
@@ -689,14 +701,10 @@ async def _mint_key_for(
             name="subscription", plan="free", user_id=user_id, locale=language
         )
         return record
-    try:
-        _, record = await store.create_persistent(
-            name="subscription", plan="free", user_id=user_id, locale=language
-        )
-        return record
-    except Exception as exc:
-        logger.error("Nie udalo sie wydac klucza dla konta %s: %s", user_id, exc)
-        return None
+    _, record = await store.create_persistent(
+        name="subscription", plan="free", user_id=user_id, locale=language
+    )
+    return record
 
 
 async def _apply_plan_to_key(
