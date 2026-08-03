@@ -19,6 +19,7 @@ in phase 8 without touching a single route.
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import secrets
 import time
@@ -49,6 +50,27 @@ PLANS: dict[str, dict[str, Any]] = {
     "all_access": {"credits": 25_000, "rate_limit_rpm": 300, "entitlements": [ALL_ENTITLEMENTS]},
     "business": {"credits": 150_000, "rate_limit_rpm": 1_200, "entitlements": [ALL_ENTITLEMENTS]},
 }
+
+
+#: Usage thresholds that earn the customer an email (§5.6). Fractions of the
+#: credit limit, checked where credits are already being counted.
+USAGE_ALERT_THRESHOLDS = (0.8, 1.0)
+
+
+def add_month(moment: datetime) -> datetime:
+    """One calendar month later, clamped to the length of the target month.
+
+    Clamping means a window anchored on the 31st becomes the 28th after
+    February and stays there. That is a one-off shift of at most three days in
+    the customer's favour, for keys minted on three days of the month, and the
+    alternative — carrying a separate anchor day through the schema — buys
+    nothing anyone would notice.
+    """
+    year = moment.year + (1 if moment.month == 12 else 0)
+    month = 1 if moment.month == 12 else moment.month + 1
+    return moment.replace(
+        year=year, month=month, day=min(moment.day, calendar.monthrange(year, month)[1])
+    )
 
 
 def generate_key(environment: str = "live") -> str:
@@ -87,13 +109,45 @@ class ApiKeyRecord:
     #: Owning Supabase Auth account. None for keys minted by the operator
     #: console before they are handed to anyone (§6.5).
     user_id: str | None = None
+    #: The credit window: when the current allowance started and when it ends.
+    #:
+    #: **Always a month long, whatever the billing cycle.** §5.3 sells credits
+    #: per month, but LemonSqueezy charges an annual subscriber once a year and
+    #: therefore sends `subscription_payment_success` once a year. Resetting
+    #: strictly on renewal, as §5.6 describes, would hand an annual customer one
+    #: month's credits for twelve months. So the credit window is monthly and
+    #: rolls on its own (`roll_period_if_due`), while the billing period lives on
+    #: the subscription row and is what the dashboard shows as "renews on".
+    #:
+    #: The columns have been in the schema since phase 7 and nothing read them;
+    #: this is what they are for. A side effect worth naming: free-tier keys
+    #: never reset before this, so 250 credits was a lifetime allowance rather
+    #: than a monthly one.
+    period_start: datetime | None = None
+    period_end: datetime | None = None
+    #: Thresholds already emailed about in the current period, as fractions.
+    #: Cleared when the period rolls, which is what makes the alert once per
+    #: period per threshold instead of once per request (§5.6).
+    usage_alerts_sent: list[float] = field(default_factory=list)
     created_at: datetime = field(
         default_factory=lambda: datetime.now(timezone.utc)
     )
 
+    def __post_init__(self) -> None:
+        # A key with no window yet gets one starting the moment it was minted,
+        # so every code path below can assume both ends exist.
+        if self.period_start is None:
+            self.period_start = self.created_at
+        if self.period_end is None:
+            self.period_end = add_month(self.period_start)
+
     @property
     def credits_remaining(self) -> int:
         return max(0, self.credits_limit - self.credits_used)
+
+    @property
+    def usage_ratio(self) -> float:
+        return self.credits_used / self.credits_limit if self.credits_limit else 0.0
 
     def allows(self, system: str) -> bool:
         return ALL_ENTITLEMENTS in self.entitlements or system in self.entitlements
@@ -160,15 +214,69 @@ class KeyStore:
         self._by_lookup[key_lookup_hash(raw)] = record
         return raw, record
 
+    def roll_period_if_due(self, record: ApiKeyRecord) -> bool:
+        """Move the credit window forward and zero the counter once it has ended.
+
+        Lazy on purpose. A monthly reset could have been a scheduled job, but
+        this service has no scheduler, the VPS deployment is a single PM2
+        process, and a job that fails to run is a customer who silently stops
+        being able to make calls. Recomputing the window when the key is next
+        touched costs one datetime comparison, cannot drift out of step with
+        wall-clock time, and survives the process being down over a renewal —
+        the reset simply happens on the first call afterwards.
+
+        The loop matters for keys nobody has used in months: it lands the window
+        on the one containing `now` rather than one step forward.
+        """
+        assert record.period_end is not None  # __post_init__ guarantees it
+        now = datetime.now(timezone.utc)
+        if now < record.period_end:
+            return False
+
+        while now >= record.period_end:
+            record.period_start = record.period_end
+            record.period_end = add_month(record.period_end)
+
+        record.credits_used = 0
+        # A new allowance means the thresholds can be crossed — and announced —
+        # again. Without this the second month's 80% email never arrives.
+        record.usage_alerts_sent = []
+        self.mark_dirty(record)
+        return True
+
+    def mark_dirty(self, record: ApiKeyRecord) -> None:
+        """Note that counters moved. A no-op without durable storage."""
+
+    def _fresh(self, record: ApiKeyRecord | None) -> ApiKeyRecord | None:
+        """Every read goes through here, so no view can show a stale window.
+
+        The operator console reading "5 000 / 5 000 used" for a key whose period
+        rolled last week would be wrong in a way that generates a support
+        ticket, and the panel is the place someone looks precisely when a
+        customer says their credits are gone.
+        """
+        if record is not None:
+            self.roll_period_if_due(record)
+        return record
+
     def get_by_id(self, key_id: str) -> ApiKeyRecord | None:
         """Find a record by its id, without the plaintext key.
 
         Used by the OAuth provider, which stores a key id against each issued
         token and never sees the key itself again.
         """
-        return next(
-            (r for r in self._by_lookup.values() if r.key_id == key_id), None
+        return self._fresh(
+            next((r for r in self._by_lookup.values() if r.key_id == key_id), None)
         )
+
+    def for_user_id(self, user_id: str) -> ApiKeyRecord | None:
+        """The account's active key — the one a subscription applies to.
+
+        Newest wins when there are several, because that is the one the customer
+        just created and is holding. Revoked keys are skipped: applying a plan
+        to a key nobody can use would report success and change nothing.
+        """
+        return next(iter(self.for_user(user_id, include_revoked=False)), None)
 
     def all_keys(self) -> list[ApiKeyRecord]:
         """Every key, newest first — the operator console's list (§6.5).
@@ -178,15 +286,22 @@ class KeyStore:
         and it meant the store could not change its own index without breaking
         code it had never heard of.
         """
+        for record in self._by_lookup.values():
+            self.roll_period_if_due(record)
         return sorted(self._by_lookup.values(), key=lambda r: r.created_at, reverse=True)
 
-    def for_user(self, user_id: str) -> list[ApiKeyRecord]:
+    def for_user(
+        self, user_id: str, include_revoked: bool = True
+    ) -> list[ApiKeyRecord]:
         """Every key owned by one account, newest first — the dashboard list."""
-        return sorted(
-            (r for r in self._by_lookup.values() if r.user_id == user_id),
-            key=lambda r: r.created_at,
-            reverse=True,
-        )
+        owned = [
+            r
+            for r in self._by_lookup.values()
+            if r.user_id == user_id and (include_revoked or r.revoked_at is None)
+        ]
+        for record in owned:
+            self.roll_period_if_due(record)
+        return sorted(owned, key=lambda r: r.created_at, reverse=True)
 
     def verify(self, raw_key: str) -> ApiKeyRecord | None:
         record = self._by_lookup.get(key_lookup_hash(raw_key))
@@ -197,6 +312,9 @@ class KeyStore:
         except VerifyMismatchError:
             return None
         record.last_used_at = datetime.now(timezone.utc)
+        # Before the caller reads `credits_remaining`: a customer whose period
+        # ended overnight must not be refused on the first call of the new one.
+        self.roll_period_if_due(record)
         return record
 
     def revoke(self, raw_key: str) -> bool:
@@ -310,6 +428,8 @@ class PersistentKeyStore(KeyStore):
                 revoked_at=_parse_ts(row.get("revoked_at")),
                 last_used_at=_parse_ts(row.get("last_used_at")),
                 user_id=row.get("user_id"),
+                period_start=_parse_ts(row.get("period_start")),
+                period_end=_parse_ts(row.get("period_end")),
                 created_at=_parse_ts(row.get("created_at")) or datetime.now(timezone.utc),
             )
             self._by_lookup[row["key_lookup"]] = record
@@ -384,6 +504,9 @@ class PersistentKeyStore(KeyStore):
         super().charge(record, credits)
         self._dirty.add(record.key_id)
 
+    def mark_dirty(self, record: ApiKeyRecord) -> None:
+        self._dirty.add(record.key_id)
+
     def verify(self, raw_key: str) -> ApiKeyRecord | None:
         record = super().verify(raw_key)
         if record is not None:
@@ -409,7 +532,15 @@ class PersistentKeyStore(KeyStore):
             record = self.get_by_id(key_id)
             if record is None:
                 continue
-            patch: dict[str, Any] = {"credits_used": record.credits_used}
+            patch: dict[str, Any] = {
+                "credits_used": record.credits_used,
+                # Carried on every flush rather than only when it moves: a reset
+                # is `credits_used` going to zero *and* the window moving, and
+                # writing one without the other would leave the database saying
+                # the customer used nothing in a period that already ended.
+                "period_start": _iso(record.period_start),
+                "period_end": _iso(record.period_end),
+            }
             if record.last_used_at is not None:
                 patch["last_used_at"] = record.last_used_at.isoformat()
             await storage.update("api_keys", {"key_id": f"eq.{key_id}"}, patch)
@@ -438,7 +569,12 @@ class PersistentKeyStore(KeyStore):
 def _parse_ts(value: str | None) -> datetime | None:
     if not value:
         return None
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _iso(moment: datetime | None) -> str | None:
+    return moment.isoformat() if moment else None
 
 
 def _row_for(record: ApiKeyRecord, key_lookup: str) -> dict[str, Any]:
@@ -454,6 +590,8 @@ def _row_for(record: ApiKeyRecord, key_lookup: str) -> dict[str, Any]:
         "credits_limit": record.credits_limit,
         "credits_used": record.credits_used,
         "rate_limit_rpm": record.rate_limit_rpm,
+        "period_start": _iso(record.period_start),
+        "period_end": _iso(record.period_end),
         "created_at": record.created_at.isoformat(),
     }
 

@@ -16,6 +16,7 @@ from app.concurrency import reset_semaphore
 from app.config import get_settings
 from app.main import create_app
 from app.oauth import reset_provider
+from app.subscriptions import reset_subscription_store
 
 #: The development key, seeded automatically outside production.
 DEV_KEY = "sk_test_development"
@@ -44,11 +45,13 @@ def _clean_state():
     reset_semaphore()
     reset_store()
     reset_provider()
+    reset_subscription_store()
     yield
     reset_cache()
     reset_semaphore()
     reset_store()
     reset_provider()
+    reset_subscription_store()
 
 
 @pytest.fixture

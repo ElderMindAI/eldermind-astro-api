@@ -72,6 +72,17 @@ class Settings(BaseSettings):
     #: Systems that move with the reference date — expire at midnight UTC.
     cache_ttl_dated_seconds: int = 60 * 60 * 24
 
+    #: LemonSqueezy variant -> plan mapping (§5.6), as
+    #: `plan:cycle=variant_id, ...` — for example
+    #: `all_access:monthly=123456,all_access:yearly=123457`.
+    #:
+    #: Empty disables the subscription module: no plan can be bought or applied,
+    #: the console reports no revenue instead of zero, and the rest of the
+    #: service is unaffected. Deny by default, same as `admin_api_key` — and the
+    #: reason Faza 9 could be built and tested before the store passed
+    #: LemonSqueezy's audit. Launching means pasting ids in here, nothing else.
+    lemonsqueezy_variants: str = ""
+
     #: Credential for `/admin/*`, held only by the Next.js server. Separate from
     #: any `sk_live_` key on purpose: a customer key must never be able to mint
     #: or revoke other customers' keys, however wide its plan. Empty means the

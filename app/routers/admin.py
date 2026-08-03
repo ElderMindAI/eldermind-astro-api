@@ -39,6 +39,17 @@ from app.errors import ApiError
 from app.health import THRESHOLDS, process_uptime_seconds, read_system_health
 from app.oauth import get_provider
 from app.storage import get_storage
+from app.subscriptions import (
+    BILLING_CYCLES,
+    GRACE_PERIOD_DAYS,
+    SubscriptionRecord,
+    apply_subscription_event,
+    configured_variants,
+    get_subscription_store,
+    parse_timestamp,
+    subscriptions_enabled,
+    variant_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +94,11 @@ def _public(record: ApiKeyRecord) -> dict[str, Any]:
         "credits_used": record.credits_used,
         "credits_remaining": record.credits_remaining,
         "rate_limit_rpm": record.rate_limit_rpm,
+        # The monthly credit window. Distinct from the billing period, which
+        # lives on the subscription: an annual customer is billed once a year
+        # and still gets credits every month (§5.6, see `ApiKeyRecord`).
+        "period_start": record.period_start.isoformat() if record.period_start else None,
+        "period_end": record.period_end.isoformat() if record.period_end else None,
         "revoked_at": record.revoked_at.isoformat() if record.revoked_at else None,
         "last_used_at": record.last_used_at.isoformat() if record.last_used_at else None,
         "created_at": record.created_at.isoformat(),
@@ -151,6 +167,65 @@ async def revoke_key(
     # that already happens in the provider, which resolves tokens through the
     # store on every call.
     return {"revoked": revoked, "key_id": key_id}
+
+
+@router.get("/subscriptions", summary="One account's subscription and what it can buy")
+async def account_subscription(_: Admin, user_id: str = Query(...)) -> dict[str, Any]:
+    """What the customer dashboard needs to draw the billing card (§6.3).
+
+    **Nothing here assumes a subscription exists.** Today nobody has one, so the
+    shape that has to be right is the empty one: `subscription: null` plus the
+    list of what could be bought. A panel that only works for paying customers
+    would be untestable until the first payment, which is the wrong order.
+    """
+    subscription = get_subscription_store().for_user(user_id)
+    return {
+        "enabled": subscriptions_enabled(),
+        "subscription": _subscription_public(subscription),
+        "available": _purchasable_plans(),
+        "grace_period_days": GRACE_PERIOD_DAYS,
+    }
+
+
+def _purchasable_plans() -> list[dict[str, Any]]:
+    """Plans with a configured variant, so the dashboard offers only what the
+    store can actually sell. Empty until the variants are configured — which is
+    exactly how the panel knows to say "not available yet" instead of opening a
+    checkout that would 404."""
+    plans: dict[str, dict[str, Any]] = {}
+    for variant in configured_variants().values():
+        entry = plans.setdefault(
+            variant.plan,
+            {
+                "plan": variant.plan,
+                "credits": PLANS[variant.plan]["credits"],
+                "rate_limit_rpm": PLANS[variant.plan]["rate_limit_rpm"],
+                "variants": {},
+            },
+        )
+        entry["variants"][variant.billing_cycle] = variant.variant_id
+    return sorted(plans.values(), key=lambda p: p["credits"])
+
+
+def _subscription_public(record: SubscriptionRecord | None) -> dict[str, Any] | None:
+    if record is None:
+        return None
+    return {
+        "subscription_id": record.subscription_id,
+        "plan": record.plan,
+        "billing_cycle": record.billing_cycle,
+        "status": record.status,
+        "entitles": record.entitles,
+        "customer_id": record.customer_id,
+        "email": record.email,
+        "currency": record.currency,
+        "amount_cents": record.amount_cents,
+        "renews_at": record.renews_at.isoformat() if record.renews_at else None,
+        "ends_at": record.ends_at.isoformat() if record.ends_at else None,
+        "grace_until": record.grace_until.isoformat() if record.grace_until else None,
+        "created_at": record.created_at.isoformat(),
+        "updated_at": record.updated_at.isoformat(),
+    }
 
 
 @router.get("/usage", summary="Usage history for one account")
@@ -381,15 +456,32 @@ async def console_stats(
             "error_rate": _ratio(errors, len(events)),
             "mcp_share": _ratio(over_mcp, len(events)),
             **_percentiles(durations),
-            # Phase 9. Null rather than 0.00 zl, which would read as "we sold
-            # nothing" instead of "payments are not wired up yet".
-            "revenue_mtd": None,
+            # Month to date, from the payments that actually happened — not
+            # inferred from the plans on keys, which would count a comped
+            # upgrade as revenue. Still `null` when no subscription has ever
+            # existed: a dash means "nothing to show", and that is a different
+            # statement from a month that genuinely earned 0 zl.
+            "revenue_mtd": _revenue_mtd(),
         },
         "traffic": _traffic_series(events, hourly=days <= 1),
         "systems": _top_systems(events),
         "statuses": _status_groups(events),
         "durations": _duration_histogram(durations),
     }
+
+
+def _revenue_mtd() -> dict[str, Any] | None:
+    """Subscription payments since the first of the month, in minor units.
+
+    Deliberately not scaled to the tile's `window` selector: "MTD" means month
+    to date whichever traffic window is on screen, and a "revenue over the last
+    24 h" figure would be read as monthly by the person glancing at it.
+    """
+    now = datetime.now(timezone.utc)
+    month_start = now.replace(
+        day=1, hour=0, minute=0, second=0, microsecond=0
+    )
+    return get_subscription_store().revenue_since(month_start)
 
 
 def _ratio(part: int, total: int) -> float | None:
@@ -794,6 +886,114 @@ async def console_block_client(
         )
     logger.info("Operator zablokowal klienta OAuth %s", client_id)
     return {"blocked": True, "client_id": client_id}
+
+
+@router.post("/console/subscriptions/apply", summary="Apply a LemonSqueezy event")
+async def console_apply_subscription(
+    _: Admin,
+    event_key: Annotated[str, Body(embed=True)],
+    event_name: Annotated[str, Body(embed=True)],
+    subscription_id: Annotated[str, Body(embed=True)],
+    variant_id: Annotated[str | None, Body(embed=True)] = None,
+    user_id: Annotated[str | None, Body(embed=True)] = None,
+    email: Annotated[str | None, Body(embed=True)] = None,
+    status: Annotated[str | None, Body(embed=True)] = None,
+    customer_id: Annotated[str | None, Body(embed=True)] = None,
+    renews_at: Annotated[str | None, Body(embed=True)] = None,
+    ends_at: Annotated[str | None, Body(embed=True)] = None,
+    amount_cents: Annotated[int | None, Body(embed=True)] = None,
+    currency: Annotated[str | None, Body(embed=True)] = None,
+) -> dict[str, Any]:
+    """The one call the subscriptions webhook makes. Idempotent by `event_key`.
+
+    **Why one endpoint and not a sequence.** The obvious alternative — list the
+    account's keys, pick one, PATCH it — is three round trips inside a channel
+    LemonSqueezy retries on any non-2xx. Three steps in a retried path are three
+    places for the state to end up half-applied, and the half-applied cases are
+    the ones nobody reproduces. This does the whole thing or none of it, and
+    says which in the response.
+
+    Never returns a 4xx for a situation the caller cannot fix: an unconfigured
+    module, an unknown variant, an unmatched account and a replay all come back
+    200 with a `reason`, because the correct behaviour for all four is for
+    LemonSqueezy to stop retrying. Only a genuinely broken request — a missing
+    key, a plan that does not exist — is an error.
+    """
+    if not event_key.strip() or not subscription_id.strip():
+        raise ApiError(
+            "INVALID_REQUEST",
+            "event_key i subscription_id sa wymagane: bez nich nie da sie "
+            "odroznic ponowienia od nowego zdarzenia.",
+        )
+
+    outcome = await apply_subscription_event(
+        event_key=event_key.strip(),
+        event_name=event_name.strip(),
+        subscription_id=subscription_id.strip(),
+        variant_id=str(variant_id) if variant_id else None,
+        user_id=user_id,
+        email=email,
+        status=status,
+        customer_id=str(customer_id) if customer_id else None,
+        renews_at=parse_timestamp(renews_at),
+        ends_at=parse_timestamp(ends_at),
+        amount_cents=amount_cents,
+        currency=currency,
+    )
+
+    key_id = outcome.get("key_id")
+    record = get_store().get_by_id(str(key_id)) if key_id else None
+    return {**outcome, "key": _public(record) if record else None}
+
+
+@router.get("/console/subscriptions", summary="Who pays, how much, since when")
+async def console_subscriptions(
+    _: Admin,
+    status: str | None = Query(None),
+) -> dict[str, Any]:
+    """The operator's subscription view (§6.5, phase 9).
+
+    Reports the configured variants alongside the subscriptions, because the
+    first question when something looks wrong is going to be "is this thing even
+    switched on" — and until the store passes audit the honest answer is no.
+    """
+    store = get_subscription_store()
+    prefixes = {r.key_id: r.key_prefix for r in get_store().all_keys()}
+
+    rows = [
+        {
+            **(_subscription_public(record) or {}),
+            "user_id": record.user_id,
+            "key_id": record.key_id,
+            "key_prefix": prefixes.get(record.key_id or ""),
+            "variant_id": record.variant_id,
+        }
+        for record in store.all()
+        if status is None or record.status == status
+    ]
+
+    return {
+        "enabled": subscriptions_enabled(),
+        "subscriptions": rows,
+        "variants": [
+            {
+                "variant_id": v.variant_id,
+                "plan": v.plan,
+                "billing_cycle": v.billing_cycle,
+            }
+            for v in configured_variants().values()
+        ],
+        "recent_events": [
+            {
+                "event_name": e.event_name,
+                "subscription_id": e.subscription_id,
+                "amount_cents": e.amount_cents,
+                "currency": e.currency,
+                "created_at": e.created_at.isoformat(),
+            }
+            for e in store.events()[:100]
+        ],
+    }
 
 
 @router.get("/console/health", summary="Process and machine health")

@@ -79,6 +79,16 @@ class SupabaseClient:
         )
         response.raise_for_status()
 
+    async def delete(self, table: str, filters: dict[str, str]) -> None:
+        """Delete matching rows. Used only to release a claimed webhook event
+        whose processing failed, so a retry is not mistaken for a duplicate."""
+        headers = dict(self._headers)
+        headers["Prefer"] = "return=minimal"
+        response = await self._http().delete(
+            f"{self._base}/{table}", headers=headers, params=filters
+        )
+        response.raise_for_status()
+
     async def update(
         self, table: str, filters: dict[str, str], patch: dict[str, Any]
     ) -> None:

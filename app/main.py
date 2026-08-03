@@ -27,6 +27,7 @@ from app.oauth_routes import register_oauth
 from app.routers import admin, oauth_consent, systems, tools
 from app.schemas import HealthResponse
 from app.storage import close_storage
+from app.subscriptions import get_subscription_store
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +89,12 @@ async def lifespan(app: FastAPI):
         # the next restart and the user sees only that the plugin broke.
         registrations = await get_provider().load()
         logger.info("Wczytano %d rejestracji OAuth z bazy", registrations)
+
+        # Subscriptions and the events already acted on. The events are what
+        # makes a webhook replay after a restart a no-op instead of a second
+        # credit reset in the middle of somebody's billing period (§5.6).
+        subscriptions = await get_subscription_store().load()
+        logger.info("Wczytano %d subskrypcji z bazy", subscriptions)
 
     # A mounted sub-application's lifespan never runs — Starlette only runs the
     # outermost one. The MCP session manager starts its task group there, so it
