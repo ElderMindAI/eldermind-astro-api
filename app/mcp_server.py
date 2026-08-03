@@ -31,6 +31,7 @@ import inspect
 import json
 import time
 import typing
+from datetime import date
 from typing import Any, Literal
 
 from mcp.server import MCPServer
@@ -38,19 +39,25 @@ from mcp.server import MCPServer
 from eldermind_core import ENGINE_VERSION
 from eldermind_core.core.errors import EldermindCoreError
 from eldermind_core.knowledge import AVAILABLE, load as load_knowledge
-from eldermind_core.profile import ALL_SYSTEMS, credits_for
+from eldermind_core.profile import (
+    ALL_SYSTEMS,
+    MAX_TRANSIT_MONTHS,
+    credits_for,
+    credits_for_transits,
+)
 
 from app.auth import (
     ApiKeyRecord,
     assert_detail_allowed,
     assert_entitled,
     assert_has_credits,
+    assert_transits_allowed,
 )
 from app.concurrency import run_calculation
 from app.dependencies import new_request_id, record_call
 from app.errors import ApiError
 from app.schemas import Subject as SubjectModel
-from app.service import compute_single, compute as compute_bundle
+from app.service import compute_single, compute as compute_bundle, compute_transits
 
 DetailLevel = Literal["summary", "standard", "full"]
 
@@ -72,6 +79,12 @@ How to use these tools well:
 3. Results default to a compact summary. Ask for `detail="standard"` only when
    the user wants specific positions, and `detail="full"` only for whole
    historical tables (the 100-year Dasha timeline, the Da Yun luck pillars).
+   `detail="full"` is not part of the free plan; if it is refused, retry at
+   `standard` rather than telling the user the chart is unavailable.
+3a. `get_transit_windows` answers *when*, the other tools answer *what*. It is
+   the only one priced by span — one credit per month scanned — so ask for the
+   range the question needs and no more. It is also the only one whose answer
+   changes tomorrow, so a cached natal chart does not make it free.
 4. If a result carries `warnings`, relay them. An unknown birth time genuinely
    makes the Ascendant, the houses and the Moon unreliable, and the user
    deserves to know that rather than being given false precision.
@@ -416,6 +429,74 @@ def build_mcp_server(api_key_resolver, request_id_resolver=new_request_id) -> MC
             started,
             # No single system owns a bundle row; the same rule REST follows.
             system=requested[0] if len(requested) == 1 else None,
+            cached=bool(payload.get("meta", {}).get("cached")),
+        )
+        payload["meta"]["credits_charged"] = credits
+        payload["meta"]["credits_remaining"] = record.credits_remaining
+        return _render(payload)
+
+    @tool(
+        name="get_transit_windows",
+        title="Upcoming transit windows",
+        description=(
+            "Sign ingresses and exact transiting aspects to the natal chart, "
+            "strongest first. USE THIS when the question is about timing — what "
+            "is coming, when a period ends, whether now is a good moment — and "
+            "NOT for what someone is like, which is a natal question.\n\n"
+            "Costs 1 credit per month scanned, so ask for the span the question "
+            "actually needs: 'the next few months' is 3, not 24. If you do scan "
+            "far ahead, raise max_windows too — the list truncates at the cap, "
+            "and the default of 20 is already reached around twelve months.\n\n"
+            "Included in All Access and Business. If it is refused, say so "
+            "plainly and do not answer the timing question from the natal chart "
+            "instead."
+        ),
+    )
+    async def get_transit_windows(
+        birth_date: str,
+        birth_time: str | None = None,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        timezone: str | None = None,
+        birth_place: str | None = None,
+        gender: Literal["male", "female"] | None = None,
+        full_name: str | None = None,
+        start_date: str | None = None,
+        months: int = 12,
+        max_windows: int = 20,
+    ) -> str:
+        subject = _subject(
+            birth_date, birth_time, latitude, longitude, timezone,
+            birth_place, gender, full_name, None,
+        )
+        started = time.perf_counter()
+        record: ApiKeyRecord = api_key_resolver()
+        # Range checked here as well as in the REST schema: an MCP call never
+        # passes through the pydantic model, so without this a model could ask
+        # for 600 months and hold the single vCPU for forty seconds.
+        if not 1 <= months <= MAX_TRANSIT_MONTHS:
+            raise ApiError(
+                "INVALID_REQUEST",
+                f"months must be between 1 and {MAX_TRANSIT_MONTHS}.",
+            )
+        if not 5 <= max_windows <= 100:
+            raise ApiError("INVALID_REQUEST", "max_windows must be between 5 and 100.")
+
+        credits = credits_for_transits(months)
+        assert_transits_allowed(record)
+        assert_has_credits(record, credits)
+
+        payload = await compute_transits(
+            subject,
+            months=months,
+            start_date=date.fromisoformat(start_date) if start_date else None,
+            max_windows=max_windows,
+        )
+        _meter(
+            record,
+            "get_transit_windows",
+            credits,
+            started,
             cached=bool(payload.get("meta", {}).get("cached")),
         )
         payload["meta"]["credits_charged"] = credits

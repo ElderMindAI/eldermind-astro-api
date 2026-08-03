@@ -193,6 +193,119 @@ def test_paid_plan_still_gets_full_detail(
     assert response.status_code == 200, response.text
 
 
+# --- Transits --------------------------------------------------------------
+#
+# Priced per month because the scan is linear in the span (~67 ms/month), which
+# makes it the heaviest call sold here — an eight-system bundle is ~41 ms total.
+# It is also the only endpoint keyed to today's date, so it is the only one a
+# client has a reason to call repeatedly for the same person.
+
+
+def test_transits_cost_one_credit_per_month(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    raw, record = store.create(plan="all_access")
+    before = record.credits_remaining
+
+    response = anonymous_client.post(
+        "/v1/transits/windows",
+        json={"subject": SUBJECT, "months": 3},
+        headers={"Authorization": f"Bearer {raw}"},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["meta"]["credits_charged"] == 3
+    assert before - record.credits_remaining == 3
+    assert body["meta"]["scan"]["months"] == 3
+    assert isinstance(body["transit_windows"], list)
+
+
+def test_transits_are_refused_on_the_free_plan(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    """A natal chart is computed once and cached forever; a transit scan is the
+    only call a free key would repeat indefinitely."""
+    raw, record = store.create(plan="free")
+    before = record.credits_remaining
+
+    response = anonymous_client.post(
+        "/v1/transits/windows",
+        json={"subject": SUBJECT, "months": 6},
+        headers={"Authorization": f"Bearer {raw}"},
+    )
+
+    assert response.status_code == 403
+    error = response.json()["error"]
+    assert error["code"] == "TRANSITS_NOT_ENTITLED"
+    assert "upgrade_url" in error
+    assert record.credits_remaining == before, "a refusal must not be charged"
+
+
+def test_free_plan_keeps_its_natal_systems_when_transits_are_refused(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    """The gate is on one endpoint, not on the plan's usefulness."""
+    raw, _ = store.create(plan="free")
+    headers = {"Authorization": f"Bearer {raw}"}
+
+    assert (
+        anonymous_client.post(
+            "/v1/transits/windows", json={"subject": SUBJECT}, headers=headers
+        ).status_code
+        == 403
+    )
+    assert (
+        anonymous_client.post(
+            "/v1/western/natal", json={"subject": SUBJECT}, headers=headers
+        ).status_code
+        == 200
+    )
+
+
+@pytest.mark.parametrize("months", [0, -1, 25, 600])
+def test_transit_span_is_bounded(
+    anonymous_client: TestClient, store: KeyStore, months: int
+) -> None:
+    """600 months would hold the single vCPU for about forty seconds."""
+    raw, _ = store.create(plan="all_access")
+    response = anonymous_client.post(
+        "/v1/transits/windows",
+        json={"subject": SUBJECT, "months": months},
+        headers={"Authorization": f"Bearer {raw}"},
+    )
+    # 400, not 422: the range is a schema rule, and this API reserves 422 for
+    # inputs the engine rejects (timezone, DST gap, date out of range).
+    assert response.status_code == 400
+
+
+def test_longer_scan_can_return_more_windows(
+    anonymous_client: TestClient, store: KeyStore
+) -> None:
+    """max_windows is exposed precisely so paying for more months buys more.
+
+    With the cap left at its default, a long scan truncates to the same list a
+    short one returns — which is what makes charging by the month defensible
+    only when the client can raise it.
+    """
+    raw, _ = store.create(plan="business")
+    headers = {"Authorization": f"Bearer {raw}"}
+
+    capped = anonymous_client.post(
+        "/v1/transits/windows",
+        json={"subject": SUBJECT, "months": 24, "max_windows": 20},
+        headers=headers,
+    ).json()["transit_windows"]
+    raised = anonymous_client.post(
+        "/v1/transits/windows",
+        json={"subject": SUBJECT, "months": 24, "max_windows": 100},
+        headers=headers,
+    ).json()["transit_windows"]
+
+    assert len(capped) == 20
+    assert len(raised) > len(capped)
+
+
 # --- Credits ---------------------------------------------------------------
 
 

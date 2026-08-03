@@ -28,8 +28,11 @@ from eldermind_core import ENGINE_VERSION
 
 from app.config import get_settings
 
-#: Systems whose output depends on the reference date.
-DATE_DEPENDENT_SYSTEMS = frozenset({"vedic", "numerology", "matrix"})
+#: Systems whose output depends on the reference date. "transits" is not one of
+#: the eight natal systems, but it is the most date-dependent thing here — a
+#: scan started "today" means something different tomorrow — so it shares the
+#: rule rather than inventing a second one.
+DATE_DEPENDENT_SYSTEMS = frozenset({"vedic", "numerology", "matrix", "transits"})
 
 
 def seconds_until_utc_midnight() -> int:

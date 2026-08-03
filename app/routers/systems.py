@@ -12,12 +12,22 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 
-from eldermind_core.profile import ALL_SYSTEMS, credits_for
+from eldermind_core.profile import (
+    ALL_SYSTEMS,
+    MAX_TRANSIT_MONTHS,
+    credits_for,
+    credits_for_transits,
+)
 
-from app.auth import assert_detail_allowed, assert_entitled, assert_has_credits
+from app.auth import (
+    assert_detail_allowed,
+    assert_entitled,
+    assert_has_credits,
+    assert_transits_allowed,
+)
 from app.dependencies import ApiKey, meter
-from app.schemas import ErrorResponse, ProfileRequest, SystemRequest
-from app.service import compute, compute_single
+from app.schemas import ErrorResponse, ProfileRequest, SystemRequest, TransitRequest
+from app.service import compute, compute_single, compute_transits
 
 router = APIRouter(prefix="/v1", tags=["systems"])
 
@@ -158,6 +168,50 @@ async def complete_profile(
     elapsed_ms = int((time.perf_counter() - started) * 1000)
 
     meter(request, api_key, "/v1/profile/complete", systems, credits, payload, elapsed_ms)
+    payload["meta"]["credits_charged"] = credits
+    payload["meta"]["credits_remaining"] = api_key.credits_remaining
+    return payload
+
+
+@router.post(
+    "/transits/windows",
+    tags=["transits"],
+    summary=f"Transit windows · 1 credit per month scanned (max {MAX_TRANSIT_MONTHS})",
+    description=(
+        "Upcoming sign ingresses and exact transiting aspects to the natal "
+        "chart, strongest first.\n\n"
+        "**Priced by span, not per call.** The scan steps day by day, so "
+        "`months` is both the range and the price: twelve months costs twelve "
+        "credits. This is the only endpoint whose result changes with today's "
+        "date, and the only one worth calling again for the same person.\n\n"
+        "**Raise `max_windows` with `months`.** The list truncates to the cap, "
+        "and the default of 20 is already reached around the twelve-month mark "
+        "— a longer scan at the default cap costs more and returns the same "
+        "list.\n\n"
+        "Included in All Access and Business."
+    ),
+    responses=_COMMON_RESPONSES,
+)
+async def transit_windows(
+    body: TransitRequest, request: Request, api_key: ApiKey
+) -> dict[str, Any]:
+    credits = credits_for_transits(body.months)
+    assert_transits_allowed(api_key)
+    assert_has_credits(api_key, credits)
+
+    started = time.perf_counter()
+    payload = await compute_transits(
+        body.subject,
+        months=body.months,
+        start_date=body.start_date,
+        max_windows=body.max_windows,
+    )
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+    # `systems=[]` because transits are not one of the eight — the usage event
+    # records the endpoint, and forcing a system name in would put a value in
+    # the per-system breakdown that does not belong to any system.
+    meter(request, api_key, "/v1/transits/windows", [], credits, payload, elapsed_ms)
     payload["meta"]["credits_charged"] = credits
     payload["meta"]["credits_remaining"] = api_key.credits_remaining
     return payload

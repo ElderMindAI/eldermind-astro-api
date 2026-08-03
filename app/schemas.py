@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from eldermind_core.core.reference import MAX_SUPPORTED_DATE, MIN_SUPPORTED_DATE
 from eldermind_core.detail import DETAIL_LEVELS
-from eldermind_core.profile import ALL_SYSTEMS
+from eldermind_core.profile import ALL_SYSTEMS, MAX_TRANSIT_MONTHS
 
 DetailLevel = Literal["summary", "standard", "full"]
 SystemName = Literal[
@@ -129,6 +129,45 @@ class ProfileRequest(BaseModel):
         if not self.systems:
             raise ValueError("systems must not be empty.")
         return self
+
+
+class TransitRequest(BaseModel):
+    """Body of the transit-window scan.
+
+    `months` is the price: one credit each. It is also the whole cost of the
+    call — the scan steps day by day from `start_date`, so doubling the span
+    doubles the work with no economy of scale to pass on.
+
+    `max_windows` is exposed rather than fixed because the two interact. The
+    scan truncates to the cap, and the default of 20 is already reached at
+    around a year — so asking for 24 months while leaving the cap at 20 buys
+    twice the CPU and returns the same list. A client paying per month deserves
+    to be able to make the extra months count.
+    """
+
+    subject: Subject
+    start_date: date | None = Field(
+        default=None,
+        description="Scan start. Defaults to today (UTC) when omitted.",
+    )
+    months: int = Field(
+        default=12,
+        ge=1,
+        le=MAX_TRANSIT_MONTHS,
+        description=(
+            f"Months to scan ahead, 1-{MAX_TRANSIT_MONTHS}. Costs one credit "
+            f"per month."
+        ),
+    )
+    max_windows: int = Field(
+        default=20,
+        ge=5,
+        le=100,
+        description=(
+            "Cap on returned windows, strongest first. Raise it alongside "
+            "`months`, or a longer scan returns the same list as a shorter one."
+        ),
+    )
 
 
 class EphemerisRequest(BaseModel):

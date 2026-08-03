@@ -8,11 +8,13 @@ function, so a fix in caching or error handling lands in both at once.
 
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
 from typing import Any
 
 from eldermind_core.core.reference import resolve_reference_date
 from eldermind_core.detail import apply_detail
 from eldermind_core.profile import ALL_SYSTEMS, Subject as EngineSubject, compute_profile
+from eldermind_core.services.ephemeris import compute_transit_windows
 from eldermind_core.services.geocoder import resolve_location_and_time
 
 from app.cache import build_key, get_cache
@@ -110,6 +112,80 @@ async def compute(
         "resolved_location": location,
     }
     return projected
+
+
+async def compute_transits(
+    subject: Subject,
+    months: int = 12,
+    start_date: date | None = None,
+    max_windows: int = 20,
+) -> dict[str, Any]:
+    """Scan forward for transit windows against the subject's natal chart.
+
+    Two cached stages, deliberately separate. The natal chart goes through
+    `compute()` like any other request, so a client who already pulled their
+    Western chart pays no ephemeris cost twice and the entry is shared with
+    every other endpoint. Only the scan itself — the part that is linear in
+    `months` and the reason this call is priced by the month — is computed here.
+
+    The scan runs under `run_calculation` for the usual reason, but it matters
+    more here than anywhere else: at ~67 ms per month a 24-month scan is ~1.6 s
+    of solid CPU, and the box has one core shared with the report worker and the
+    frontend. Left on the event loop it would stall every other request in
+    flight, not just this one.
+    """
+    scan_start = start_date or datetime.now(timezone.utc).date()
+
+    # detail="full" because the projection would otherwise strip the planet
+    # longitudes the scan needs. This is internal depth, not the caller's —
+    # transits have no detail parameter, so no plan ceiling applies to it.
+    natal = await compute(subject, ["western"], "full")
+    western = natal.get("western") or {}
+
+    key = build_key(
+        "transits",
+        {
+            "subject": natal["subject"],
+            "start_date": scan_start.isoformat(),
+            "months": months,
+            "max_windows": max_windows,
+        },
+    )
+
+    cache = get_cache()
+    windows = await cache.get(key)
+    cached = windows is not None
+
+    if windows is None:
+        computed = await run_calculation(
+            compute_transit_windows,
+            natal_planets=western.get("planets") or [],
+            start_date=scan_start,
+            months=months,
+            natal_ascendant=western.get("ascendant"),
+            natal_midheaven=western.get("midheaven"),
+            max_windows=max_windows,
+        )
+        # The cache stores dicts, so the list travels wrapped.
+        windows = {"windows": computed}
+        await cache.set(key, windows, cache.ttl_for(["transits"]))
+
+    return {
+        "meta": {
+            **natal.get("meta", {}),
+            # The natal chart may have been a hit while the scan was a miss.
+            # Reporting the scan's own status is the honest answer, because the
+            # scan is what the client paid per month for.
+            "cached": cached,
+            "scan": {
+                "start_date": scan_start.isoformat(),
+                "months": months,
+                "max_windows": max_windows,
+            },
+        },
+        "subject": natal["subject"],
+        "transit_windows": windows["windows"],
+    }
 
 
 async def compute_single(

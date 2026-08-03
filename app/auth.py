@@ -70,24 +70,33 @@ PLANS: dict[str, dict[str, Any]] = {
         "rate_limit_rpm": 10,
         "entitlements": [ALL_ENTITLEMENTS],
         "max_detail": "standard",
+        "transits": False,
     },
     "starter": {
         "credits": 5_000,
         "rate_limit_rpm": 60,
         "entitlements": [],
         "max_detail": "full",
+        # False, matching what §5.3 sells: "one system of your choice". Transits
+        # are derived from the Western chart and cut across the catalogue, so
+        # including them here would hand a single-system plan a second system by
+        # the back door — and the plan's own feature list never promised them.
+        # Revisit when the pick-a-system screen exists and Starter can be sold.
+        "transits": False,
     },
     "all_access": {
         "credits": 25_000,
         "rate_limit_rpm": 300,
         "entitlements": [ALL_ENTITLEMENTS],
         "max_detail": "full",
+        "transits": True,
     },
     "business": {
         "credits": 150_000,
         "rate_limit_rpm": 1_200,
         "entitlements": [ALL_ENTITLEMENTS],
         "max_detail": "full",
+        "transits": True,
     },
 }
 
@@ -722,6 +731,31 @@ def assert_entitled(record: ApiKeyRecord, systems: list[str]) -> None:
             f"Your {record.plan} plan does not include: {', '.join(sorted(missing))}.",
             extra={"upgrade_url": "https://eldermind.io/api/pricing", "systems": missing},
         )
+
+
+def assert_transits_allowed(record: ApiKeyRecord) -> None:
+    """Transits are a paid feature on every plan that has one.
+
+    Not folded into `entitlements`: those name the eight natal systems, and the
+    free tier holds the wildcard so that breadth stays its selling point. This
+    is a different axis. A natal chart is immutable — computed once, cached by
+    the client forever — so free credits spent on one never come back as load.
+    A transit scan is the only call keyed to *today*, which makes it the only
+    one a free key would repeat indefinitely, at ~67 ms per month scanned on a
+    box with one vCPU.
+    """
+    if PLANS.get(record.plan, PLANS["free"]).get("transits", False):
+        return
+    raise ApiError(
+        "TRANSITS_NOT_ENTITLED",
+        (
+            f"Transit windows are not included in the {record.plan} plan. The "
+            f"natal systems remain available. Tell the user this needs a paid "
+            f"plan — do not substitute a natal chart for the transits they asked "
+            f"for, and do not invent dates."
+        ),
+        extra={"upgrade_url": "https://eldermind.io/api/pricing"},
+    )
 
 
 def assert_detail_allowed(record: ApiKeyRecord, detail: str) -> None:

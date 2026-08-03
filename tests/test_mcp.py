@@ -70,6 +70,7 @@ async def test_advertises_the_planned_toolset(server) -> None:
         "get_numerology",
         "get_draconic_chart",
         "get_complete_profile",
+        "get_transit_windows",
         "get_animal_design",
         "lookup_knowledge",
         "get_usage",
@@ -94,6 +95,37 @@ async def test_descriptions_tell_the_model_when_to_call(server) -> None:
 async def test_every_tool_has_a_schema(server) -> None:
     for tool in await server.list_tools():
         assert tool.input_schema["type"] == "object"
+
+
+async def test_transit_tool_is_priced_by_span_and_gated_like_rest(store) -> None:
+    """MCP is a translation layer, not a second product: same price, same gate.
+
+    Worth its own test because the MCP path never touches the pydantic schema
+    that bounds `months` on the REST side — the check has to be repeated in the
+    tool, or a model could ask for fifty years and hold the single vCPU.
+    """
+    # The transit tool takes no reference_date: it scans forward from
+    # start_date, so a natal reference point would mean nothing to it.
+    birth = {k: v for k, v in BIRTH.items() if k != "reference_date"}
+
+    _, paid = store.create(plan="all_access")
+    server = build_mcp_server(lambda: paid)
+    before = paid.credits_remaining
+
+    payload = await call(server, "get_transit_windows", {**birth, "months": 4})
+    assert payload["meta"]["credits_charged"] == 4
+    assert before - paid.credits_remaining == 4
+
+    excess = await call(server, "get_transit_windows", {**birth, "months": 600})
+    assert excess["error"] == "INVALID_REQUEST"
+
+    _, free = store.create(plan="free")
+    free_server = build_mcp_server(lambda: free)
+    remaining = free.credits_remaining
+
+    refused = await call(free_server, "get_transit_windows", birth)
+    assert refused["error"] == "TRANSITS_NOT_ENTITLED"
+    assert free.credits_remaining == remaining, "a refusal must not be charged"
 
 
 async def test_resources_and_prompts_are_published(server) -> None:
