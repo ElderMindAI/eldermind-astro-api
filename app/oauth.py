@@ -57,7 +57,7 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 from eldermind_core.profile import ALL_SYSTEMS
 
-from app.auth import ALL_ENTITLEMENTS, ApiKeyRecord, get_store
+from app.auth import ALL_ENTITLEMENTS, ApiKeyRecord, get_store, hash_key
 from app.storage import get_storage
 
 logger = logging.getLogger(__name__)
@@ -123,10 +123,23 @@ class EldermindOAuthProvider:
         self.clients: dict[str, OAuthClientInformationFull] = {}
         self.pending: dict[str, PendingAuthorization] = {}
         self.codes: dict[str, AuthorizationCode] = {}
+        #: Keyed by `hash_key(token)`, **never by the token itself**, and the
+        #: `.token` field of the value holds that same hash.
+        #:
+        #: Two reasons, and the second is why it is done this way rather than
+        #: the obvious way. First: a bearer token in a database is a working
+        #: credential, exactly what `hash_key` exists to stop for API keys —
+        #: there is no reason to hold OAuth tokens to a weaker standard.
+        #: Second: these survive a restart now, and a row can only be restored
+        #: under the key it was stored by. Keeping memory keyed by the raw token
+        #: would make the durable copy unrestorable, which is the whole point.
         self.access_tokens: dict[str, AccessToken] = {}
         self.refresh_tokens: dict[str, RefreshToken] = {}
-        #: token/code -> api key id. Keeps the OAuth layer from having to know
-        #: anything about how keys are stored.
+        #: token hash / authorization code -> api key id. Keeps the OAuth layer
+        #: from having to know anything about how keys are stored.
+        #:
+        #: Codes are *not* hashed: they live for seconds, never leave memory,
+        #: and are one-shot by construction.
         self.subjects: dict[str, str] = {}
         #: client_id -> when the operator blocked it. Present means blocked.
         self.blocked: dict[str, datetime] = {}
@@ -158,7 +171,59 @@ class EldermindOAuthProvider:
                 self.blocked[client.client_id] = _parse_ts(row["blocked_at"])
             if row.get("created_at"):
                 self.registered_at[client.client_id] = _parse_ts(row["created_at"])
+
+        await self._load_tokens(storage)
         return len(rows)
+
+    async def _load_tokens(self, storage) -> int:
+        """Restore live tokens so a deploy does not log every connector out.
+
+        Before this, access and refresh tokens lived only in memory: every
+        `pm2 restart` silently ended every MCP session, and the user saw a
+        connector that had worked yesterday asking to sign in again. Client
+        registrations already survived, which made the failure look random
+        rather than like what it was.
+
+        Expired rows are dropped rather than loaded — restoring a token only to
+        refuse it on first use costs a database round trip and buys nothing.
+        """
+        now = time.time()
+        try:
+            rows = await storage.select("oauth_tokens", {"select": "*"})
+        except Exception as exc:  # noqa: BLE001 - a missing table must not stop startup
+            logger.warning(
+                "Nie udalo sie wczytac tokenow OAuth (czy tabela oauth_tokens "
+                "istnieje?): %s",
+                exc,
+            )
+            return 0
+
+        restored = 0
+        for row in rows:
+            try:
+                expires = int(_parse_ts(row["expires_at"]).timestamp())
+            except Exception:  # noqa: BLE001 - malformed row
+                continue
+            if expires < now:
+                continue
+
+            token_hash = row["token_hash"]
+            scopes = row.get("scopes") or []
+            common = {
+                "token": token_hash,
+                "client_id": row["client_id"],
+                "scopes": scopes,
+                "expires_at": expires,
+            }
+            if row["kind"] == "access":
+                self.access_tokens[token_hash] = AccessToken(**common)
+            else:
+                self.refresh_tokens[token_hash] = RefreshToken(**common)
+            self.subjects[token_hash] = row["key_id"]
+            restored += 1
+
+        logger.info("Wczytano %d zywych tokenow OAuth", restored)
+        return restored
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         # A blocked client is treated as one that was never registered. The SDK
@@ -331,25 +396,40 @@ class EldermindOAuthProvider:
 
     # --- Token issuance -------------------------------------------------
 
-    def _issue(self, client_id: str, scopes: list[str], key_id: str) -> OAuthToken:
+    async def _issue(self, client_id: str, scopes: list[str], key_id: str) -> OAuthToken:
         access = f"mcp_at_{secrets.token_urlsafe(32)}"
         refresh = f"mcp_rt_{secrets.token_urlsafe(32)}"
         now = time.time()
 
-        self.access_tokens[access] = AccessToken(
-            token=access,
+        access_hash = hash_key(access)
+        refresh_hash = hash_key(refresh)
+        access_expires = int(now + ACCESS_TOKEN_TTL_SECONDS)
+        refresh_expires = int(now + REFRESH_TOKEN_TTL_SECONDS)
+
+        self.access_tokens[access_hash] = AccessToken(
+            token=access_hash,
             client_id=client_id,
             scopes=scopes,
-            expires_at=int(now + ACCESS_TOKEN_TTL_SECONDS),
+            expires_at=access_expires,
         )
-        self.refresh_tokens[refresh] = RefreshToken(
-            token=refresh,
+        self.refresh_tokens[refresh_hash] = RefreshToken(
+            token=refresh_hash,
             client_id=client_id,
             scopes=scopes,
-            expires_at=int(now + REFRESH_TOKEN_TTL_SECONDS),
+            expires_at=refresh_expires,
         )
-        self.subjects[access] = key_id
-        self.subjects[refresh] = key_id
+        self.subjects[access_hash] = key_id
+        self.subjects[refresh_hash] = key_id
+
+        await self._persist_tokens(
+            [
+                ("access", access_hash, access_expires),
+                ("refresh", refresh_hash, refresh_expires),
+            ],
+            client_id=client_id,
+            key_id=key_id,
+            scopes=scopes,
+        )
 
         return OAuthToken(
             access_token=access,
@@ -359,6 +439,52 @@ class EldermindOAuthProvider:
             scope=" ".join(scopes),
         )
 
+    async def _persist_tokens(
+        self,
+        tokens: list[tuple[str, str, int]],
+        client_id: str,
+        key_id: str,
+        scopes: list[str],
+    ) -> None:
+        """Write tokens through so a restart does not log every connector out.
+
+        Failure is logged, not raised: the token already works in memory, and
+        refusing to hand it over because the *durability* write failed would
+        turn a database hiccup into a broken login.
+        """
+        storage = get_storage()
+        if storage is None:
+            return
+        try:
+            await storage.insert(
+                "oauth_tokens",
+                [
+                    {
+                        "token_hash": token_hash,
+                        "kind": kind,
+                        "client_id": client_id,
+                        "key_id": key_id,
+                        "scopes": scopes,
+                        "expires_at": datetime.fromtimestamp(
+                            expires, tz=timezone.utc
+                        ).isoformat(),
+                    }
+                    for kind, token_hash, expires in tokens
+                ],
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Nie udalo sie zapisac tokenow OAuth: %s", exc)
+
+    async def _forget_token(self, token_hash: str) -> None:
+        """Drop a token from the database as well as from memory."""
+        storage = get_storage()
+        if storage is None:
+            return
+        try:
+            await storage.delete("oauth_tokens", {"token_hash": f"eq.{token_hash}"})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Nie udalo sie skasowac tokenu OAuth: %s", exc)
+
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
@@ -367,16 +493,18 @@ class EldermindOAuthProvider:
         key_id = self.subjects.pop(authorization_code.code, None)
         if key_id is None:
             raise ValueError("Authorization code is not bound to an account.")
-        return self._issue(client.client_id, authorization_code.scopes, key_id)
+        return await self._issue(client.client_id, authorization_code.scopes, key_id)
 
     async def load_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: str
     ) -> RefreshToken | None:
-        token = self.refresh_tokens.get(refresh_token)
+        token_hash = hash_key(refresh_token)
+        token = self.refresh_tokens.get(token_hash)
         if token is None or token.client_id != client.client_id:
             return None
         if token.expires_at and token.expires_at < time.time():
-            self.refresh_tokens.pop(refresh_token, None)
+            self.refresh_tokens.pop(token_hash, None)
+            await self._forget_token(token_hash)
             return None
         return token
 
@@ -397,17 +525,21 @@ class EldermindOAuthProvider:
 
         # Rotation: the old refresh token dies with its replacement's birth, so
         # a stolen one is useful only until the legitimate client next refreshes.
+        # `.token` already holds the hash — see `_issue`.
         self.refresh_tokens.pop(refresh_token.token, None)
         self.subjects.pop(refresh_token.token, None)
-        return self._issue(client.client_id, granted, key_id)
+        await self._forget_token(refresh_token.token)
+        return await self._issue(client.client_id, granted, key_id)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
-        access = self.access_tokens.get(token)
+        token_hash = hash_key(token)
+        access = self.access_tokens.get(token_hash)
         if access is None:
             return None
         if access.expires_at and access.expires_at < time.time():
-            self.access_tokens.pop(token, None)
-            self.subjects.pop(token, None)
+            self.access_tokens.pop(token_hash, None)
+            self.subjects.pop(token_hash, None)
+            await self._forget_token(token_hash)
             return None
         return access
 
@@ -415,6 +547,7 @@ class EldermindOAuthProvider:
         self.access_tokens.pop(token.token, None)
         self.refresh_tokens.pop(token.token, None)
         self.subjects.pop(token.token, None)
+        await self._forget_token(token.token)
 
     # --- Bridge back to the API key layer -------------------------------
 
@@ -424,14 +557,15 @@ class EldermindOAuthProvider:
         This is the join between the two auth mechanisms: everything downstream
         sees an `ApiKeyRecord` and does not care how the caller proved identity.
         """
-        access = self.access_tokens.get(token)
+        token_hash = hash_key(token)
+        access = self.access_tokens.get(token_hash)
         if access is None:
             return None
         if access.expires_at and access.expires_at < time.time():
-            self.access_tokens.pop(token, None)
+            self.access_tokens.pop(token_hash, None)
             return None
 
-        key_id = self.subjects.get(token)
+        key_id = self.subjects.get(token_hash)
         if key_id is None:
             return None
 
