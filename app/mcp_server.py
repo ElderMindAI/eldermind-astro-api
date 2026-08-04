@@ -56,6 +56,7 @@ from app.auth import (
 from app.concurrency import run_calculation
 from app.dependencies import new_request_id, record_call
 from app.errors import ApiError
+from app.jobs import await_transit_scan as _await_transit_scan
 from app.schemas import Subject as SubjectModel
 from app.service import compute_single, compute as compute_bundle, compute_transits
 
@@ -486,11 +487,18 @@ def build_mcp_server(api_key_resolver, request_id_resolver=new_request_id) -> MC
         assert_transits_allowed(record)
         assert_has_credits(record, credits)
 
-        payload = await compute_transits(
+        # Queued like the REST route — the CPU cost is the same wherever the
+        # call comes from — but **awaited here**. A chat model cannot poll: it
+        # would have to decide to call a second tool, and a conversation that
+        # ends with "your job id is abc123" is a worse product than one that
+        # waits two seconds. The queue still does its job, which is keeping the
+        # scan out of the API process and serialised against other scans.
+        payload = await _await_transit_scan(
             subject,
             months=months,
             start_date=date.fromisoformat(start_date) if start_date else None,
             max_windows=max_windows,
+            key_id=record.key_id,
         )
         _meter(
             record,

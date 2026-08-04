@@ -37,6 +37,10 @@ _STATUS_BY_CODE: dict[str, int] = {
     "DETAIL_NOT_ENTITLED": 403,
     "TRANSITS_NOT_ENTITLED": 403,
     "UNKNOWN_KNOWLEDGE_KEY": 404,
+    # Emitowane od zawsze przez handler 404 nizej, ale az do teraz nie bylo tu -
+    # wiec `raise ApiError("NOT_FOUND", ...)` z kodu trasy dawalo 500. Katalog
+    # bledow ogłaszal kod, ktorego zadna trasa nie mogla poprawnie podniesc.
+    "NOT_FOUND": 404,
     "INVALID_TIMEZONE": 422,
     "AMBIGUOUS_LOCAL_TIME": 422,
     "DATE_OUT_OF_RANGE": 422,

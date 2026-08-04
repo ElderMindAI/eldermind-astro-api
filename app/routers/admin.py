@@ -44,6 +44,7 @@ from app.auth import (
 from app.config import get_settings
 from app.errors import ApiError
 from app.health import THRESHOLDS, process_uptime_seconds, read_system_health
+from app.jobs import queue_health
 from app.oauth import get_provider
 from app.storage import get_storage
 from app.subscriptions import (
@@ -1121,15 +1122,10 @@ async def console_health(_: Admin) -> dict[str, Any]:
         },
         "system": read_system_health(),
         "calculations": {"slots": settings.max_concurrent_calculations},
-        # Transits do not go through a queue yet — that is a deployment task
-        # (§2.5, DEFERRED_VPS_TASKS 5). Reporting depth 0 would say "the queue is
-        # empty", which is a different and untrue statement.
-        "queue": {
-            "available": False,
-            "reason": (
-                "Tranzyty nie ida jeszcze przez kolejke RQ. Wchodzi razem "
-                "z wdrozeniem API na VPS (Faza 10)."
-            ),
-        },
+        # Real numbers since phase 10 — the transit queue exists now. Still
+        # `None` rather than `0` whenever Redis cannot be read: "no jobs
+        # waiting" and "nobody is draining this queue" look the same on a
+        # dashboard and mean opposite things.
+        "queue": queue_health(),
         "thresholds": THRESHOLDS,
     }

@@ -22,6 +22,11 @@ dependencies = [
     "pydantic==2.13.4",
     "pydantic-settings==2.14.2",
     "redis==8.1.0",
+    # Kolejka skanow tranzytowych. Wymagana, nie opcjonalna: bez niej
+    # `app.jobs` cicho wraca do liczenia w procesie API, czyli dokladnie do
+    # zachowania, ktore ta kolejka mial usunac - 932 ms CPU w procesie
+    # obslugujacym wszystkie pozostale zadania.
+    "rq==2.10.0",
     "argon2-cffi==25.1.0",
     "httpx==0.28.1",
 ]

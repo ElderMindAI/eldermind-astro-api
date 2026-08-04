@@ -49,6 +49,14 @@ class Settings(BaseSettings):
 
     # --- Storage ---
     redis_url: str = "redis://127.0.0.1:6379/3"
+    #: Job queue for transit scans. A **different database** from the cache on
+    #: purpose: flushing the cache to force a recompute must not also throw away
+    #: queued work, and the report backend's own RQ lives in db 0.
+    jobs_redis_url: str = "redis://127.0.0.1:6379/4"
+    #: How long a synchronous caller (the MCP tool, and any client that asked
+    #: for `wait=true`) waits for a queued scan before giving up on waiting.
+    #: The job keeps running; only the waiting stops.
+    transit_wait_timeout_seconds: float = 120.0
     #: When false the service runs fully in-process: an in-memory cache and a
     #: static development key. Lets the whole API be tested without Redis.
     use_redis: bool = False

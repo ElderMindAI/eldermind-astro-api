@@ -432,9 +432,15 @@ def test_health_states_what_it_cannot_measure(admin_client: TestClient) -> None:
     if not body["system"]["available"]:
         assert body["system"]["reason"]
 
-    # Transits do not go through a queue yet; depth 0 would claim it is empty.
-    assert body["queue"]["available"] is False
-    assert "Faza 10" in body["queue"]["reason"]
+    # The transit queue exists since phase 10, but there is no Redis here.
+    # What must hold is the rule, not the wording: an unreadable queue reports
+    # `None`, never `0`. On a dashboard "no jobs waiting" and "nobody is
+    # draining this queue" look identical and mean opposite things.
+    queue = body["queue"]
+    assert queue["available"] is False
+    assert queue["depth"] is None, "unmeasurable depth reported as a number"
+    assert queue["workers"] is None
+    assert queue["reason"], "refused to measure without saying why"
 
 
 def test_health_carries_the_migration_thresholds(admin_client: TestClient) -> None:
