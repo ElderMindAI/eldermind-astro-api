@@ -91,6 +91,42 @@ def _configured() -> bool:
     return bool(settings.resend_api_key and settings.resend_from_email)
 
 
+#: Public alias. `app.monitoring` sends the operator's alerts through the same
+#: function rather than growing a second mailer — one place that knows how to
+#: talk to Resend, one place to fix when a send starts failing.
+resend_configured = _configured
+
+
+async def send_email(to: str, subject: str, html: str, text: str) -> None:
+    """POST one message to Resend. Raises on refusal; callers decide what that means.
+
+    Split out of `_send_usage_alert` when the operator alerts arrived, because
+    the alternative was a second copy of the same request with the same
+    error-handling subtleties — including the one below, which took a while to
+    learn: Resend puts the actual reason ("domain not verified", "from address
+    not allowed") in the body, so raising on the status code alone leaves
+    whoever reads the log with nothing to act on.
+    """
+    settings = get_settings()
+    async with httpx.AsyncClient(timeout=10.0) as http:
+        response = await http.post(
+            _RESEND_ENDPOINT,
+            headers={"Authorization": f"Bearer {settings.resend_api_key}"},
+            json={
+                "from": settings.resend_from_email,
+                "to": [to],
+                "subject": subject,
+                "html": html,
+                "text": text,
+            },
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"Resend odrzucil wiadomosc ({response.status_code}): "
+                f"{response.text[:500]}"
+            )
+
+
 def _schedule(coroutine) -> None:
     """Run a coroutine detached from the request, or drop it.
 
@@ -124,31 +160,8 @@ async def _send_usage_alert(record: ApiKeyRecord, threshold: int) -> None:
             )
             return
 
-        settings = get_settings()
         subject, html, text = _compose(record, threshold)
-
-        async with httpx.AsyncClient(timeout=10.0) as http:
-            response = await http.post(
-                _RESEND_ENDPOINT,
-                headers={"Authorization": f"Bearer {settings.resend_api_key}"},
-                json={
-                    "from": settings.resend_from_email,
-                    "to": [recipient],
-                    "subject": subject,
-                    "html": html,
-                    "text": text,
-                },
-            )
-            if response.status_code >= 400:
-                # Resend puts the actual reason in the body — "API key is
-                # invalid", "domain not verified", "from address not allowed".
-                # `raise_for_status()` alone would log "400 Bad Request" and
-                # leave whoever reads that log with nothing to act on, which is
-                # exactly how a broken notification stays broken for a month.
-                raise RuntimeError(
-                    f"Resend odrzucil wiadomosc ({response.status_code}): "
-                    f"{response.text[:500]}"
-                )
+        await send_email(recipient, subject, html, text)
 
         logger.info(
             "Wyslano powiadomienie o %s%% zuzycia dla klucza %s", threshold, record.key_id

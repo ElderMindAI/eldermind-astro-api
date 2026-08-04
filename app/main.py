@@ -96,6 +96,15 @@ async def lifespan(app: FastAPI):
         subscriptions = await get_subscription_store().load()
         logger.info("Wczytano %d subskrypcji z bazy", subscriptions)
 
+    # Operator alerts (§5c). Only in production: on a workstation there is no
+    # /proc to read and nothing worth waking anyone about, and a loop that
+    # measures nothing every five minutes is just noise in the test suite.
+    monitor: asyncio.Task | None = None
+    if settings.is_production:
+        from app.monitoring import alert_loop
+
+        monitor = asyncio.create_task(alert_loop())
+
     # A mounted sub-application's lifespan never runs — Starlette only runs the
     # outermost one. The MCP session manager starts its task group there, so it
     # has to be entered here or every /mcp request fails with
@@ -108,6 +117,8 @@ async def lifespan(app: FastAPI):
             async with mcp_server.session_manager.run():
                 yield
     finally:
+        if monitor is not None:
+            monitor.cancel()
         # Shutdown is the one flush that must not be skipped: whatever is still
         # buffered here is charges already served to a customer.
         if flusher is not None:

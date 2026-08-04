@@ -89,6 +89,19 @@ class Settings(BaseSettings):
     #: page: someone who has just run out needs to see their own numbers first.
     dashboard_url: str = "https://eldermind.io/pl/dashboard"
 
+    #: Who gets the operator alerts (§5c). Empty disables sending — the loop
+    #: still runs and still logs, which is what makes a missing address visible
+    #: instead of silent.
+    operator_email: str = ""
+    #: How often the box is checked. Five minutes: a load spike that matters
+    #: lasts longer than that, and a shorter period would mostly measure the
+    #: cost of measuring on a one-vCPU machine.
+    alert_check_seconds: float = 300.0
+    #: Minimum gap between two mails about the *same* threshold. A machine under
+    #: load crosses the same line on every pass, and sixty identical messages is
+    #: an inbox nobody reads — which is the same as having no alerting.
+    alert_repeat_seconds: float = 3600.0
+
     #: LemonSqueezy variant -> plan mapping (§5.6), as
     #: `plan:cycle=variant_id, ...` — for example
     #: `all_access:monthly=123456,all_access:yearly=123457`.

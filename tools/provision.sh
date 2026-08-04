@@ -100,6 +100,13 @@ ELDERMIND_RESEND_API_KEY=$RESEND_KEY
 ELDERMIND_RESEND_FROM_EMAIL=$RESEND_FROM
 ELDERMIND_DASHBOARD_URL=https://eldermind.io/pl/dashboard
 
+# Alerty o stanie maszyny (5c). Progi zyja w app/health.py i sa te same,
+# ktore rysuje konsola operatora - tutaj konfiguruje sie tylko adresata
+# i czestotliwosc.
+ELDERMIND_OPERATOR_EMAIL=${OPERATOR_EMAIL:-eldermindgonzo@gmail.com}
+ELDERMIND_ALERT_CHECK_SECONDS=300
+ELDERMIND_ALERT_REPEAT_SECONDS=3600
+
 # Pusta wartosc = modul subskrypcji wylaczony (deny by default). Wlaczenie to
 # wklejenie czterech identyfikatorow wariantow po audycie LemonSqueezy.
 ELDERMIND_LEMONSQUEEZY_VARIANTS=

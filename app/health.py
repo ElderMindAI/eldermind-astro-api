@@ -49,6 +49,16 @@ THRESHOLDS: dict[str, dict[str, Any]] = {
         "direction": "below",
         "note": "Brak swapu przy 1909 MB RAM: jeden skok pamieci zabija losowy proces.",
     },
+    # Dodany w Fazie 10 razem z sama kolejka. Skan trwa ~1 s, wiec 20 czekajacych
+    # to okolo pol minuty zaleglosci - jeszcze do nadrobienia. Powyzej 50 albo
+    # worker nie zyje, albo ktos zapetlil wywolania i kolejka juz nie wroci.
+    "queue_depth": {
+        "label": "Kolejka tranzytow",
+        "warning": 20,
+        "critical": 50,
+        "direction": "above",
+        "note": "Skan trwa ~1 s. Glebokosc 50 to ponad minuta zaleglosci albo martwy worker.",
+    },
 }
 
 
