@@ -8,7 +8,9 @@ version = "0.1.0"
 description = "Public REST + MCP service over the Eldermind calculation engine."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "Proprietary" }
+# Zrodlo widoczne, prawa zastrzezone — nie jest to zadna licencja OSI, wiec
+# nie ma dla niej identyfikatora SPDX. Wiazace sa warunki w pliku LICENSE.
+license = { file = "LICENSE" }
 
 # Pinned to the stack this code actually runs on, verified by installing from
 # scratch. `mcp` 2.x moved the server class to `mcp.server.MCPServer` and needs

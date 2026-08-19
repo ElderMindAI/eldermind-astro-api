@@ -3,9 +3,9 @@
 Osiem systemów ezoterycznych. Jedno API. Gotowe dla AI.
 
 REST pod `/v1/*` i serwer **MCP** pod `/mcp` — dwa interfejsy nad tym samym
-rdzeniem [`eldermind-core`](../eldermind-core), w jednym procesie. Zero
-duplikacji logiki: cache, limit współbieżności, kredyty i obsługa błędów istnieją
-w jednym egzemplarzu.
+rdzeniem [`eldermind-core`](https://github.com/ElderMindAI/eldermind-core),
+w jednym procesie. Zero duplikacji logiki: cache, limit współbieżności, kredyty
+i obsługa błędów istnieją w jednym egzemplarzu.
 
 ## Co liczy
 
@@ -20,7 +20,7 @@ w torze wykonania.**
 
 **Determinizm.** Każde obliczenie jest czystą funkcją swoich argumentów. Przypnij
 `reference_date`, a te same dane wejściowe zwrócą te same bajty bezterminowo.
-23 testy złote wywalają build, jeśli ruszy się choć jedna liczba.
+29 testów złotych wywala build, jeśli ruszy się choć jedna liczba.
 
 **Poziomy szczegółowości.** Pełny profil to ~30 KB, czyli ~7 700 tokenów — jedno
 wywołanie narzędzia zjadłoby kontekst modelu, zanim ten zdąży cokolwiek powiedzieć.
@@ -39,12 +39,25 @@ podbiegunowym matematycznie nieokreślony).
 
 ## Szybki start
 
+Rdzeń jest osobnym repozytorium i **nie ma go na PyPI**, więc trzeba go
+sklonować obok i zainstalować pierwszy — w odwrotnej kolejności `pip` próbuje
+pobrać `eldermind-core` z sieci i przerywa instalację.
+
 ```bash
+git clone https://github.com/ElderMindAI/eldermind-core.git
+git clone https://github.com/ElderMindAI/eldermind-astro-api.git
+cd eldermind-astro-api
+
+python -m venv .venv && . .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -e ../eldermind-core
 pip install -e ".[dev,mcp]"
 cp .env.example .env.local
 uvicorn app.main:app --port 8010 --reload
 ```
+
+Wymagany Python 3.11+. Ekstras `[mcp]` nie jest opcjonalny w praktyce: bez niego
+serwis wstaje, odpowiada 200 na `/health` i ma komplet tras REST — ale nie ma
+`/mcp`, czyli tego, na czym stoi produkt.
 
 Dokumentacja interaktywna: <http://127.0.0.1:8010/docs>
 
@@ -165,14 +178,26 @@ Każda awaria wygląda tak samo:
 
 ## Bezpieczeństwo i RODO
 
-Klucze: **argon2id**, plaintext nigdy nie trafia do bazy. Klucz cache'u to
-SHA-256 wejść — nie da się z niego odtworzyć daty urodzenia. `usage_events`
-zawiera wyłącznie metryki; data urodzenia i imię **nigdy** nie trafiają do zapisu
-ani do logów. Test tego pilnuje.
+Klucze: **HMAC-SHA256 z pepperem**, plaintext nigdy nie trafia do bazy —
+przechowujemy hash i krótki prefiks (`sk_live_a1b2…`), po którym użytkownik
+rozpoznaje własne klucze w panelu. Pepper żyje w środowisku, nie w bazie, więc
+sam wyciek bazy nie wystarczy do podrobienia klucza — i, co ciekawsze, nie
+wystarczy też **zapis** do bazy. Hashe sprzed tej zmiany zaczynają się od
+`$argon2id$` i są nadal akceptowane przy weryfikacji.
+
+Klucz cache'u to SHA-256 wejść — nie da się z niego odtworzyć daty urodzenia.
+`usage_events` zawiera wyłącznie metryki; data urodzenia i imię **nigdy** nie
+trafiają do zapisu ani do logów. Test tego pilnuje.
 
 ## Testy
 
 ```bash
-pytest                        # 85 testów
-pytest ../eldermind-core      # 95 testów, w tym 23 złote
+pytest                        # 281 testów
+pytest ../eldermind-core      # 122 testy, w tym 29 złotych
 ```
+
+## Licencja
+
+Kod jest **udostępniony do wglądu, nie open source**. Wolno go czytać, studiować
+i oceniać; użycie w produkcie lub usłudze wymaga pisemnej zgody. Pełne warunki:
+[`LICENSE`](LICENSE).
