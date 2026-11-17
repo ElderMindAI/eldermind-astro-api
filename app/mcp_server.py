@@ -736,7 +736,9 @@ with padas. Vimshottari Dasha projected over 100 years with antardashas.
 Sade Sati located by searching Saturn's actual sign ingresses, not by
 approximating 2.5 years per sign.
 
-**BaZi.** Solar terms via `cnlunar`. Da Yun direction follows the year pillar
+**BaZi.** The year pillar changes at Li Chun, the moment the Sun reaches 315°
+(Swiss Ephemeris), not at the Chinese New Year; month, day and hour pillars via
+`cnlunar`, the day changing at 23:00 local. Da Yun direction follows the year pillar
 polarity and gender; if gender is not supplied, the forward direction is assumed
 and the response says so.
 
