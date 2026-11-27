@@ -78,8 +78,11 @@ _SYSTEMS: list[tuple[str, str, str, str]] = [
         "/matrix/destiny",
         "matrix",
         "Matrix of Destiny",
-        "Core vertices, intermediate points, karmic/wealth/relationship lines, "
-        "Personal Destiny 40 and the decade timeline.",
+        "Core vertices, the full octagram with inner points, heart points, the "
+        "love-money line, karmic and wealth lines, Personal Destiny 40, the "
+        "decade timeline and the current point of the 0-80 age ring. "
+        "`detail: full` adds the whole ring (64 points, every 1.25 years). "
+        "`lines.relationship` is deprecated since engine 1.1.0 — use `love_money`.",
     ),
     (
         "/bazi/chart",

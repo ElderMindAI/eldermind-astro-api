@@ -165,6 +165,24 @@ async def test_summary_is_the_default_and_is_small(server) -> None:
     assert len(json.dumps(summary)) < len(json.dumps(full)) / 5
 
 
+async def test_matrix_tool_returns_the_age_ring_by_level(server) -> None:
+    """Engine 1.1.0: summary has the current ring point, full the whole ring."""
+    summary = (await call(server, "get_matrix_of_destiny", BIRTH))["matrix"]
+    # 2026-07-31 is 32.9 years after 1993-09-01: the segment opened at 32.5.
+    assert summary["current_point"]["arcana"] == 12
+    assert summary["current_point"]["start_date"] == "2026-03-01"
+    assert summary["next_point"]["start_date"] == "2027-06-01"
+    assert "age_ring" not in summary
+
+    standard = (await call(server, "get_matrix_of_destiny", {**BIRTH, "detail": "standard"}))["matrix"]
+    assert standard["love_money"] == {"love": 8, "mid": 20, "money": 7}
+    assert standard["octagram"]["top_right"]["value"] == 4
+    assert "age_ring" not in standard
+
+    full = (await call(server, "get_matrix_of_destiny", {**BIRTH, "detail": "full"}))["matrix"]
+    assert len(full["age_ring"]) == 64
+
+
 async def test_summary_uses_names_a_model_can_read(server) -> None:
     payload = await call(server, "get_complete_profile", BIRTH)
 

@@ -367,9 +367,12 @@ def build_mcp_server(api_key_resolver, request_id_resolver=new_request_id) -> MC
     )
     _register_system_tool(
         "matrix", "get_matrix_of_destiny", "Matrix of Destiny",
-        "Matrix of Destiny: the core vertices with their arcana, the karmic, "
-        "wealth and relationship lines, Personal Destiny 40 and the decade "
-        "timeline. 1 credit.",
+        "Matrix of Destiny: the core vertices with their arcana, Personal "
+        "Destiny 40, the decade timeline and the point of the age ring in force "
+        "now (one every 1.25 years, with the date the next one starts). "
+        "detail='standard' adds the full octagram with its inner points and the "
+        "love-money line; detail='full' adds the whole 0-80 age ring (64 points). "
+        "1 credit.",
     )
     _register_system_tool(
         "bazi", "get_bazi", "BaZi Four Pillars",

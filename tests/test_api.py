@@ -44,6 +44,22 @@ def test_single_system_endpoint(client: TestClient, system: str, route: str) -> 
     assert set(payload) == {"meta", "subject", system}
 
 
+def test_matrix_endpoint_carries_engine_1_1_fields(client: TestClient) -> None:
+    """REST default (`standard`): octagram and love-money line, no 64-point ring."""
+    response = client.post("/v1/matrix/destiny", json={"subject": SUBJECT})
+    assert response.status_code == 200, response.text
+    matrix = response.json()["matrix"]
+
+    assert matrix["octagram"]["left"] == {"value": 1, "name": "Mag", "in1": 12, "in2": 11}
+    assert matrix["love_money"] == {"love": 8, "mid": 20, "money": 7}
+    assert matrix["timeline"]["decades"]["30"]["vertex"] == "top_right"
+    assert "lines.relationship" in matrix["deprecated"]
+    assert "age_ring" not in matrix
+
+    full = client.post("/v1/matrix/destiny", json={"subject": SUBJECT, "detail": "full"})
+    assert len(full.json()["matrix"]["age_ring"]) == 64
+
+
 def test_health(client: TestClient) -> None:
     response = client.get("/health")
     assert response.status_code == 200
