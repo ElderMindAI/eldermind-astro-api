@@ -34,3 +34,11 @@ The whole degree is now truncated, not rounded: 29°40′ Capricorn is
 `Capricorn 29` (it was `Capricorn 0` — the start of the sign the point is
 leaving) and 8°40′ is `8` (it was `9`). Every point between x°30′ and x°59′
 moves one degree down; `sign` and `draconic_longitude` are unchanged.
+
+**Changed values — Gene Keys EQ and Core/Vocation** (2026-11-28, still 1.1.0,
+before any deploy; `/v1/gene-keys/profile`, `get_gene_keys`, the Gene Keys part of
+`/v1/profile/complete`). EQ now comes from the Personality (natal) Mars and
+Core Wound/Vocation from the Design (pre-natal) Mars, as the Gene Keys FAQ
+lists them; the two sources were swapped. For everyone whose two Mars differ,
+EQ and Core/Vocation exchange their `key.line`. The other nine spheres are
+unchanged.
