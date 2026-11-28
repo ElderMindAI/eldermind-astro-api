@@ -34,6 +34,9 @@ The whole degree is now truncated, not rounded: 29°40′ Capricorn is
 `Capricorn 29` (it was `Capricorn 0` — the start of the sign the point is
 leaving) and 8°40′ is `8` (it was `9`). Every point between x°30′ and x°59′
 moves one degree down; `sign` and `draconic_longitude` are unchanged.
+At `detail=summary` the draconic `sun` and `moon` now show the real position
+in the sign, from `draconic_longitude`, truncated to hundredths
+(`Capricorn 29.67°`); they used to print the whole degree as `29.00°`.
 
 **Changed values — Gene Keys EQ and Core/Vocation** (2026-11-28, still 1.1.0,
 before any deploy; `/v1/gene-keys/profile`, `get_gene_keys`, the Gene Keys part of
