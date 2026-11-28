@@ -26,3 +26,11 @@ standard chart. Expect a different `arcana_number` for almost every decade.
 
 **Deprecated — `lines.relationship`.** Unchanged, kept for compatibility, but
 it summed the wrong points. Use `love_money`. Listed in `matrix.deprecated`.
+
+**Changed values — draconic `degree_in_sign`** (2026-11-28, still 1.1.0,
+before any deploy; `/v1/draconic/chart`, `get_draconic_chart`, the draconic
+part of `/v1/profile/complete`, `/v1/tools/positions` with `zodiac=draconic`).
+The whole degree is now truncated, not rounded: 29°40′ Capricorn is
+`Capricorn 29` (it was `Capricorn 0` — the start of the sign the point is
+leaving) and 8°40′ is `8` (it was `9`). Every point between x°30′ and x°59′
+moves one degree down; `sign` and `draconic_longitude` are unchanged.
