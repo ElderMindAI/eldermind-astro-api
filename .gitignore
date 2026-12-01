@@ -23,3 +23,6 @@ htmlcov/
 .idea/
 Thumbs.db
 Desktop.ini
+
+# Supabase CLI: lokalny cache (linked-project, wersja CLI)
+supabase/.temp/
