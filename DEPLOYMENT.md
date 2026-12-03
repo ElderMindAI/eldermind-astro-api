@@ -92,6 +92,21 @@ z nagłówkiem `WWW-Authenticate`**, a nie 200, nie 307 i nie 421. Konektor
 odkrywa logowanie **wyłącznie** z tej odpowiedzi; bez niej dodałby serwer,
 zameldował sukces i wywracał się na każdym wywołaniu.
 
+## Wdrożenie z `git archive` (od S13, 03.12.2026)
+
+Kod jedzie z zatwierdzonego commitu (`git archive --prefix=eldermind-astro-api/ main`), `rsync --delete`
+z wykluczeniami `.env.local`, `/.env.local.bak*`, `.venv`, `__pycache__`, `.pytest_cache`, `*.egg-info`,
+`/.vscode`, `*.bak-*` (ręczne kopie plików na serwerze). Gdy zmienia się tylko kod (nie zależności w
+`pyproject.toml`), `pip install -e` pakietu API nie jest potrzebny — wystarczy `pm2 restart eldermind-astro-api`.
+Rdzeń w venvie API: `pip install -e /var/www/eldermind-core`, potem restart `eldermind-astro-api`
+**i** `eldermind-astro-worker` (tranzyty liczy worker).
+
+**Pułapka:** na Windowsie z `core.autocrlf=true` `git archive` oddaje pliki z CRLF. Python tego nie widzi,
+ale `bash tools/verify_local.sh` padał na składni (`then\r`) i `curl` dostawał adres z `\r` (HTTP 000) —
+wygląda na niedziałające API, choć API działa. Od 03.12 `.gitattributes` wymusza LF dla `*.sh`.
+Kontrola po wdrożeniu S13: nagłówek `x-engine-version` i wykres drakoniczny przez `app.service.compute_single`
+(ta sama droga co `/v1/*`, bez klucza i bez naliczania kredytów).
+
 ## Czego nie restartować
 
 ```bash

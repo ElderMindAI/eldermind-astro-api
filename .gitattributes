@@ -1,0 +1,3 @@
+# Skrypty dla VPS (sh na Linuksie): zawsze LF. Bez tej reguly `git archive` na Windowsie
+# (core.autocrlf=true) oddaje je z CRLF i bash pada na skladni — S13 03.12.2026: tools/verify_local.sh.
+*.sh text eol=lf
