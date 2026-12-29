@@ -1,5 +1,7 @@
 # Wdrożenie `eldermind-astro-api`
 
+**Od 2026-12-29 produkcja stoi na `167.86.100.69`** (Contabo, 6 vCPU, 12 GB; procesy PM2 w `/root/ecosystem.eldermind.config.js`).
+
 Stan na 2026-08-04, po pierwszym wdrożeniu na `31.70.109.184`.
 
 ## Układ na serwerze
