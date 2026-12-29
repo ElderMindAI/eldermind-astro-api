@@ -16,6 +16,7 @@ every key and every call. So the properties worth defending are different:
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -450,7 +451,8 @@ def test_health_carries_the_migration_thresholds(admin_client: TestClient) -> No
         "/admin/console/health", headers=ADMIN
     ).json()["thresholds"]
 
-    assert thresholds["load_5"]["critical"] == 1.5
+    # Per core: the load limits scale with the machine that reports them.
+    assert thresholds["load_5"]["critical"] == round(1.5 * (os.cpu_count() or 1), 1)
     assert thresholds["ram_available_mb"]["critical"] == 300
 
 

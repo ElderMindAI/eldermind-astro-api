@@ -25,15 +25,19 @@ from typing import Any
 #: When this process started. Module import happens once per process, at startup.
 PROCESS_STARTED = time.time()
 
+#: Load average counts runnable processes on the whole machine, so its limits are
+#: per core. §2.5 wrote them for one vCPU; since 29.12.2026 the box has six.
+CPU_COUNT = os.cpu_count() or 1
+
 #: §2.5, "Kiedy migrowac z tego VPS-a". Warning is the level at which to start
 #: planning; critical is the level at which the plan should already be done.
 THRESHOLDS: dict[str, dict[str, Any]] = {
     "load_5": {
         "label": "Load average (5 min)",
-        "warning": 0.7,
-        "critical": 1.5,
+        "warning": round(0.7 * CPU_COUNT, 1),
+        "critical": round(1.5 * CPU_COUNT, 1),
         "direction": "above",
-        "note": "Powyzej 1,5 utrzymujacego sie: migracja na 2-4 vCPU.",
+        "note": "Powyzej 1,5 na rdzen utrzymujacego sie: wiecej vCPU.",
     },
     "ram_available_mb": {
         "label": "RAM dostepny",
@@ -47,7 +51,7 @@ THRESHOLDS: dict[str, dict[str, Any]] = {
         "warning": 1,
         "critical": 1,
         "direction": "below",
-        "note": "Brak swapu przy 1909 MB RAM: jeden skok pamieci zabija losowy proces.",
+        "note": "Brak swapu: jeden skok pamieci zabija losowy proces.",
     },
     # Dodany w Fazie 10 razem z sama kolejka. Skan trwa ~1 s, wiec 20 czekajacych
     # to okolo pol minuty zaleglosci - jeszcze do nadrobienia. Powyzej 50 albo
