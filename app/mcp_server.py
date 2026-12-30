@@ -741,10 +741,11 @@ approximating 2.5 years per sign.
 
 **BaZi.** The year and month pillars change at the moment of their solar term
 (Jie): the year at Li Chun, when the Sun reaches 315°, not at the Chinese New
-Year, each month at the next 30° (Swiss Ephemeris). Day and hour pillars via
-`cnlunar`, the day changing at 23:00 local. Da Yun direction follows the year pillar
-polarity and gender; if gender is not supplied, the forward direction is assumed
-and the response says so.
+Year, each month at the next 30° (Swiss Ephemeris). Day and hour pillars follow
+the true solar time of the birth place (UT, longitude, equation of time), the day
+changing at 23:00 of that time; `pillar_time` shows it. Da Yun direction follows
+the year pillar polarity and gender; if gender is not supplied, the forward
+direction is assumed and the response says so.
 
 **Western.** Placidus houses, Ptolemaic aspects within an 8° orb.
 
